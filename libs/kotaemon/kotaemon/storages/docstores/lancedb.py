@@ -7,6 +7,31 @@ from .base import BaseDocumentStore
 
 MAX_DOCS_TO_GET = 10**4
 
+# LanceDB 的 FTS 默认分词器（以及上游写死的 en_stem）是给英文用的：
+# 中文没有空格，simple/en_stem 切出来的 token 基本没有意义，全文检索会返回
+# 大量无关块。这里改用 2 字 ngram，不依赖外部分词器。
+# 实测（3824 chunks，问“1-2年级的核心发展任务是什么”）：
+#   2-2 gram：目标块 rank 4；2-3 gram：rank 7；3-3 gram：rank 12；simple：找不到。
+# 注意：tokenizer_name 必须保持 None，否则 create_fts_index 会忽略这些显式配置。
+_CHINESE_FTS_CONFIG = {
+    "base_tokenizer": "ngram",
+    "ngram_min_length": 2,
+    "ngram_max_length": 2,
+    "stem": False,
+    "remove_stop_words": False,
+    "lower_case": False,
+    "ascii_folding": False,
+}
+
+
+def _create_fts_index(document_collection) -> None:
+    document_collection.create_fts_index(
+        "text",
+        replace=True,
+        **_CHINESE_FTS_CONFIG,
+    )
+
+
 
 class LanceDBDocumentStore(BaseDocumentStore):
     """LancdDB document store which support full-text search query"""
@@ -53,11 +78,18 @@ class LanceDBDocumentStore(BaseDocumentStore):
                 document_collection.add(data)
 
         if refresh_indices:
-            document_collection.create_fts_index(
-                "text",
-                tokenizer_name="en_stem",
-                replace=True,
-            )
+            _create_fts_index(document_collection)
+
+    def refresh_fts_index(self) -> None:
+        """重建全文索引。
+
+        全量建库时 `add()` 会按批重建索引，既慢又可能在最后一批之前就结束；
+        建库脚本应该在所有 chunk 写完后调用一次这里，保证索引覆盖完整数据。
+        """
+        if self.collection_name not in self.db_connection.table_names():
+            return
+        document_collection = self.db_connection.open_table(self.collection_name)
+        _create_fts_index(document_collection)
 
     def query(
         self, query: str, top_k: int = 10, doc_ids: Optional[list] = None
@@ -137,11 +169,7 @@ class LanceDBDocumentStore(BaseDocumentStore):
         document_collection.delete(query_filter)
 
         if refresh_indices:
-            document_collection.create_fts_index(
-                "text",
-                tokenizer_name="en_stem",
-                replace=True,
-            )
+            _create_fts_index(document_collection)
 
     def drop(self):
         """Drop the document store"""

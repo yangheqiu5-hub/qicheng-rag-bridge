@@ -62,6 +62,44 @@ KH_ZIP_INPUT_DIR.mkdir(parents=True, exist_ok=True)
 os.environ["HF_HOME"] = str(KH_APP_DATA_DIR / "huggingface")
 os.environ["HF_HUB_CACHE"] = str(KH_APP_DATA_DIR / "huggingface")
 
+# fastembed does the same thing, but defaults to the OS temp directory, which can be
+# wiped between restarts and is missed by any `ktem_app_data` backup. Pin it to the
+# app data directory as well.
+# NOTE: the bundled BAAI/bge-small-zh-v1.5 entry in fastembed only declares a GCS
+# source, which is unreachable from some networks, so `eval/set_embedding.py` seeds
+# this directory from the equivalent HuggingFace repo.
+os.environ.setdefault(
+    "FASTEMBED_CACHE_PATH", str(KH_APP_DATA_DIR / "huggingface")
+)
+
+# 本地定制：把 .docx / .csv 接到原生 loader 上。
+# 默认的 KH_DEFAULT_FILE_EXTRACTORS 把 .docx、.csv、.doc、.pptx、.xls、图片全部指向
+# unstructured，而本项目故意没装 unstructured（它是 kotaemon 的 [adv] extra）。
+# DocxReader 基于 python-docx，会把表格抽成独立的 CSV Document，对“问表格数字”友好。
+FILE_INDEX_PIPELINE_FILE_EXTRACTORS = {
+    ".docx": "kotaemon.loaders.DocxReader",
+    ".csv": "kotaemon.loaders.TxtReader",
+}
+
+# 切块参数。index config 里的 chunk_size/chunk_overlap 为 0 时会回退到这里；
+# eval/build_index.py 会显式把值写进 index config，这里只作为兜底默认。
+FILE_INDEX_PIPELINE_SPLITTER_CHUNK_SIZE = int(
+    config("KH_CHUNK_SIZE", default=512)
+)
+FILE_INDEX_PIPELINE_SPLITTER_CHUNK_OVERLAP = int(
+    config("KH_CHUNK_OVERLAP", default=64)
+)
+
+# 建库时给每个 chunk 补上下文卡片（本地复刻智谱知识库的“上下文增强”）：
+# 文档摘要 + 所在章节 + 本节摘要会拼在正文前，一起参与向量化和全文索引。
+# 卡片缓存在 ktem_app_data/contextual_cache.json，重建索引不会重复调 LLM；
+# LLM 失败会自动退化为结构卡片，不阻断建库。用 .env 的
+# KH_CONTEXTUAL_RETRIEVAL=false 可以整体关掉。
+FILE_INDEX_PIPELINE_CONTEXTUAL = config(
+    "KH_CONTEXTUAL_RETRIEVAL", default=True, cast=bool
+)
+FILE_INDEX_CONTEXTUAL_WORKERS = 4
+
 # doc directory
 KH_DOC_DIR = this_dir / "docs"
 
@@ -95,12 +133,34 @@ KH_DOCSTORE = {
     "__type__": "kotaemon.storages.LanceDBDocumentStore",
     "path": str(KH_USER_DATA_DIR / "docstore"),
 }
+def _vectorstore_path() -> str:
+    """Chroma 的落盘路径。
+
+    Windows 坑（2026-10 实测）：chromadb 0.5.16 的 chroma-hnswlib 在**非 ASCII
+    路径**下会静默失败——向量写进了 chroma.sqlite3，但段目录里只生成
+    index_metadata.pickle，data_level0.bin / header.bin 等索引文件一个不写。
+    下次进程启动加载时报 `RuntimeError: Cannot open header file`，检索永远
+    返回 0 条（表现为"索引建了但问什么都说没找到"）。
+
+    所以：数据目录路径含中文时，把向量库整体挪到同盘的 ASCII 目录。
+    可用 KH_VECTORSTORE_PATH（.env）显式覆盖；Linux 服务器路径一般是 ASCII，
+    走默认（ktem_app_data/user_data/vectorstore）不受影响。
+    """
+    override = config("KH_VECTORSTORE_PATH", default="").strip()
+    if override:
+        return override
+    default = str(KH_USER_DATA_DIR / "vectorstore")
+    if os.name == "nt" and not default.isascii():
+        return str(Path(Path(default).anchor) / "ktem_vectorstore")
+    return default
+
+
 KH_VECTORSTORE = {
     # "__type__": "kotaemon.storages.LanceDBVectorStore",
     "__type__": "kotaemon.storages.ChromaVectorStore",
     # "__type__": "kotaemon.storages.MilvusVectorStore",
     # "__type__": "kotaemon.storages.QdrantVectorStore",
-    "path": str(KH_USER_DATA_DIR / "vectorstore"),
+    "path": _vectorstore_path(),
 }
 KH_LLMS = {}
 KH_EMBEDDINGS = {}
@@ -342,7 +402,11 @@ SETTINGS_REASONING = {
     },
     "lang": {
         "name": "Language",
-        "value": "en",
+        # 默认回答语言。上游是 "en"，本项目语料是中文，改成 "zh"。
+        # 聊天页右上角那个下拉框读的就是这个 value，并且它会在提交时
+        # 覆盖 Settings 表里的 reasoning.lang（见 pages/chat/__init__.py:1244），
+        # 所以只能改这里，写进数据库没用。
+        "value": "zh",
         "choices": [(lang, code) for code, lang in SUPPORTED_LANGUAGE_MAP.items()],
         "component": "dropdown",
     },

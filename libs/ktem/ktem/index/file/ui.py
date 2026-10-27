@@ -1751,7 +1751,13 @@ class FileSelector(BasePage):
     def default(self):
         if self._app.f_user_management:
             return "disabled", [], -1
-        return "disabled", [], 1
+        # 上游默认返回 "disabled"，但它不在下面 Radio 的 choices（all/select）里，
+        # 界面上看起来一个都没选中；get_selected_ids() 对 "disabled" 直接返回空，
+        # 检索管线于是整段跳过（表现为"有答案、但完全没有引用"）。
+        # 关闭用户管理时 Source.user 固定是 "default"（见 BaseApp.__init__ 的
+        # user_id State），所以这里默认检索全部文件，且 user_id 必须给 "default"
+        # 而不是 1，否则按 user 过滤会拿到 0 个文件。
+        return "all", [], "default"
 
     def on_building_ui(self):
         default_mode, default_selector, user_id = self.default()

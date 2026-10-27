@@ -224,14 +224,28 @@ class VectorRetrieval(BaseRetrieval):
             vs_query_thread.join()
             ds_query_thread.join()
 
+            # Reciprocal Rank Fusion（RRF）：上游实现把所有全文检索结果排在
+            # 向量结果前面再截断到 top_k，只要全文结果够 top_k 条，向量结果就
+            # 一条都进不来（表现为 hybrid 退化成纯 FTS）。这里改为按排名融合，
+            # 去重也改成比较 doc_id（原来的 `doc not in vs_ids` 是 Document 和
+            # 字符串列表比较，永远为真）。
+            rrf_k = 60
+            fused: dict[str, list] = {}
+            for rank, (doc, score) in enumerate(
+                zip(vs_docs, vs_scores), start=1
+            ):
+                fused[doc.doc_id] = [doc, 1.0 / (rrf_k + rank), score]
+            for rank, doc in enumerate(ds_docs, start=1):
+                entry = fused.get(doc.doc_id)
+                if entry is None:
+                    fused[doc.doc_id] = [doc, 1.0 / (rrf_k + rank), -1.0]
+                else:
+                    entry[1] += 1.0 / (rrf_k + rank)
+
+            ordered = sorted(fused.values(), key=lambda item: item[1], reverse=True)
             result = [
-                RetrievedDocument(**doc.to_dict(), score=-1.0)
-                for doc in ds_docs
-                if doc not in vs_ids
-            ]
-            result += [
                 RetrievedDocument(**doc.to_dict(), score=score)
-                for doc, score in zip(vs_docs, vs_scores)
+                for doc, _, score in ordered
             ]
             print(f"Got {len(vs_docs)} from vectorstore")
             print(f"Got {len(ds_docs)} from docstore")

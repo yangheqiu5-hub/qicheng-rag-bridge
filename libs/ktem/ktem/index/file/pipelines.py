@@ -50,6 +50,7 @@ from kotaemon.indices.rankings import BaseReranking, LLMReranking, LLMTrulensSco
 from kotaemon.indices.splitters import BaseSplitter, TokenSplitter
 
 from .base import BaseFileIndexIndexing, BaseFileIndexRetriever
+from .contextual import ContextualChunker
 
 logger = logging.getLogger(__name__)
 
@@ -333,6 +334,7 @@ class IndexPipeline(BaseComponent):
     loader: BaseReader
     splitter: BaseSplitter | None
     chunk_batch_size: int = 200
+    contextualizer: Optional[ContextualChunker] = None
 
     Source = Param(help="The SQLAlchemy Source table")
     Index = Param(help="The SQLAlchemy Index table")
@@ -375,6 +377,14 @@ class IndexPipeline(BaseComponent):
             all_chunks = self.splitter(text_docs)
         else:
             all_chunks = text_docs
+
+        # 上下文增强：给每个 chunk 补“文档摘要 + 章节卡片”，
+        # 卡片和原文一起进向量库与全文索引（见 contextual.py）。
+        if self.contextualizer is not None and all_chunks:
+            full_text = "\n".join(doc.text for doc in text_docs)
+            all_chunks = self.contextualizer(
+                chunks=all_chunks, full_text=full_text, file_name=file_name
+            )
 
         # add the thumbnails doc_id to the chunks
         for chunk in all_chunks:
@@ -781,6 +791,13 @@ class IndexDocumentPipeline(BaseFileIndexIndexing):
         print(f"Chunk size: {chunk_size}, chunk overlap: {chunk_overlap}")
 
         print("Using reader", reader)
+
+        contextualizer = None
+        if getattr(settings, "FILE_INDEX_PIPELINE_CONTEXTUAL", False):
+            contextualizer = ContextualChunker(
+                max_workers=getattr(settings, "FILE_INDEX_CONTEXTUAL_WORKERS", 4)
+            )
+
         pipeline: IndexPipeline = IndexPipeline(
             loader=reader,
             splitter=TokenSplitter(
@@ -790,6 +807,7 @@ class IndexDocumentPipeline(BaseFileIndexIndexing):
                 backup_separators=["\n", ".", "\u200B"],
             ),
             run_embedding_in_thread=self.run_embedding_in_thread,
+            contextualizer=contextualizer,
             Source=self.Source,
             Index=self.Index,
             VS=self.VS,

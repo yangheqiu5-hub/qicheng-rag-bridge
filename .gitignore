@@ -476,4 +476,5 @@ doc_env/
 
 # application data
 ktem_app_data/
+ktem_app_data.bak.*/
 gradio_tmp/
