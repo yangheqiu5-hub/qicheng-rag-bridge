@@ -121,6 +121,11 @@ KH_SECTION_EXPANSION = config("KH_SECTION_EXPANSION", default=True, cast=bool)
 KH_MAX_SECTION_DOCS = int(config("KH_MAX_SECTION_DOCS", default=3))
 KH_MAX_SECTION_CHARS = int(config("KH_MAX_SECTION_CHARS", default=6000))
 
+# 学科过滤：问题点名了某学科（语文/英语/数学…）时，检索结果里"章节标题明确属于
+# 其它学科"的证据整条丢弃，从源头杜绝跨学科串料。问题没点名学科则不启用（不误伤
+# 对比类/综合类问题）。开关走 .env，不写 Settings 表。
+KH_DISCIPLINE_FILTER = config("KH_DISCIPLINE_FILTER", default=True, cast=bool)
+
 # doc directory
 KH_DOC_DIR = this_dir / "docs"
 

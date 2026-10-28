@@ -42,6 +42,48 @@ from .base import BaseReasoning
 logger = logging.getLogger(__name__)
 
 
+# ── 学科过滤：从章节标题判定学科，杜绝跨学科串料 ─────────────────────────
+# 每个学科一组同义关键词（出现在章节标题里即认定该节属于此学科）。
+# 只用于"丢弃明确属于别的学科"，判不准就保留（fail-open），绝不误伤。
+_DISCIPLINE_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "语文": ("语文", "大语文"),
+    "英语": ("英语", "英文", "外语", "二外"),
+    "数学": ("数学", "奥数"),
+    "艺术": ("艺术",),
+    "体育": ("体育",),
+    "科技": ("科技",),
+    "物理": ("物理",),
+    "化学": ("化学",),
+    "生物": ("生物",),
+    "历史": ("历史",),
+    "地理": ("地理",),
+    "政治": ("政治", "道法", "道德与法治"),
+}
+
+
+def _disciplines_in(text: str) -> set[str]:
+    """返回给定文本里出现的学科集合（可能为多个，如对比章节）。"""
+    if not text:
+        return set()
+    return {
+        name
+        for name, kws in _DISCIPLINE_KEYWORDS.items()
+        if any(kw in text for kw in kws)
+    }
+
+
+def _doc_discipline(doc) -> set[str]:
+    """判定一条检索证据属于哪个学科：优先看章节标题 metadata，回退正文前缀。"""
+    md = getattr(doc, "metadata", None) or {}
+    title = md.get("section_title") or ""
+    found = _disciplines_in(title)
+    if found:
+        return found
+    # 分块正文形如 "【章节】2.11 语文资源避坑指南…"；整节文档正文首行也是标题
+    return _disciplines_in((getattr(doc, "text", "") or "")[:80])
+
+
+
 class AddQueryContextPipeline(BaseComponent):
 
     n_last_interactions: int = 5
@@ -118,6 +160,32 @@ class FullQAPipeline(BaseReasoning):
     )
     add_query_context: AddQueryContextPipeline = AddQueryContextPipeline.withx()
 
+    def _filter_cross_discipline(
+        self, message: str, docs: list[RetrievedDocument]
+    ) -> list[RetrievedDocument]:
+        """问题点名学科时，丢弃"章节明确属于另一个学科"的证据，从源头杜绝串料。
+
+        - 问题里没有任何学科词 → 原样返回（对比/综合类问题不受影响）。
+        - 只丢"明确且完全属于另一个学科"的证据；中性章节（分龄/总论/无学科词）保留。
+        - 全被丢光则回退原列表，绝不产生空证据。
+        """
+        if not getattr(flowsettings, "KH_DISCIPLINE_FILTER", True) or not docs:
+            return docs
+        asked = _disciplines_in(message)
+        if not asked:
+            return docs
+
+        def keep(doc) -> bool:
+            dd = _doc_discipline(doc)
+            return (not dd) or bool(dd & asked)
+
+        kept = [doc for doc in docs if keep(doc)]
+        dropped = len(docs) - len(kept)
+        if dropped and kept:
+            print(f"[discipline] asked={asked} dropped {dropped} off-subject doc(s)")
+            return kept
+        return docs
+
     def retrieve(
         self, message: str, history: list
     ) -> tuple[list[RetrievedDocument], list[Document]]:
@@ -160,6 +228,7 @@ class FullQAPipeline(BaseReasoning):
 
             plot_docs.extend(retriever_docs_plot)
 
+        docs = self._filter_cross_discipline(message, docs)
         info = [
             Document(
                 channel="info",
@@ -269,6 +338,7 @@ class FullQAPipeline(BaseReasoning):
             take(entry["doc"])
 
         docs = [rrf[doc_id]["doc"] for doc_id in selected_ids]
+        docs = self._filter_cross_discipline(message, docs)
         info = [
             Document(
                 channel="info",
