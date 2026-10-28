@@ -31,6 +31,11 @@ from theflow.settings import settings as flowsettings
 
 KH_APP_DATA_DIR = getattr(flowsettings, "KH_APP_DATA_DIR", ".")
 KH_GRADIO_SHARE = getattr(flowsettings, "KH_GRADIO_SHARE", False)
+# 端口必须固定：不能依赖 gradio "从 7860 起自动 +1"。本机 7860 归另一套
+# rag-system 用，自动 +1 会让本项目漂到 7861/7862…，启动脚本既无法判断
+# "是不是自己已经在跑"，也可能误开出别人的界面。默认 7861，用
+# KH_APP_PORT 覆盖（服务器部署按需改，配合 MIGRATION.md）。
+KH_APP_PORT = int(os.getenv("KH_APP_PORT", "7861"))
 GRADIO_TEMP_DIR = os.getenv("GRADIO_TEMP_DIR", None)
 # override GRADIO_TEMP_DIR if it's not set
 if GRADIO_TEMP_DIR is None:
@@ -48,6 +53,7 @@ demo = app.make()
 localize_ui(demo)
 demo.queue().launch(
     favicon_path=app._favicon,
+    server_port=KH_APP_PORT,
     inbrowser=True,
     allowed_paths=[
         "libs/ktem/ktem/assets",
