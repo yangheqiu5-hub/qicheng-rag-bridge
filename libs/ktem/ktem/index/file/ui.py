@@ -141,7 +141,10 @@ class File(gr.File):
         if self.type == "filepath":
             if f.orig_name and Path(file_name).name != f.orig_name:
                 file_name = str(Path(file_name).parent / f.orig_name)
-                os.rename(f.path, file_name)
+                # Windows: os.rename 在目标已存在时抛 FileExistsError,而该临时目录名
+                # 按"路径+大小"哈希固定,重试必撞车(带括号/特殊字符的 .docx 会永久卡死)。
+                # os.replace 目标存在时覆盖,跨平台一致。
+                os.replace(f.path, file_name)
             file = tempfile.NamedTemporaryFile(delete=False, dir=self.GRADIO_CACHE)
             file.name = file_name
             return NamedString(file_name)
