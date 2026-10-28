@@ -177,6 +177,7 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
         print(f"retrieval_kwargs: {retrieval_kwargs.keys()}")
         docs = self.vector_retrieval(text=text, top_k=self.top_k, **retrieval_kwargs)
         print("retrieval step took", time.time() - s_time)
+        docs = self._expand_sections(docs)
 
         if not self.get_extra_table:
             return docs
@@ -222,6 +223,73 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
             else self.llm_scorer(documents=documents, query=query)
         )
         return docs
+
+    def _expand_sections(
+        self, docs: list[RetrievedDocument]
+    ) -> list[RetrievedDocument]:
+        """章节扩展：命中块所属整节原文补全。
+
+        同一节被 512-token 切成多块时，只召回其中一块会漏掉本节其余要点
+        （例如"五维并进"只出现 1 维）。这里把命中的分块换成建库时写好的
+        整节原文文档，保留原分块在结果里的位置，同一节只展开一次。
+        开关与上限都走 flowsettings，关闭即恢复原行为。
+        """
+        if not getattr(settings, "KH_SECTION_EXPANSION", True) or not docs:
+            return docs
+
+        max_section_docs = int(getattr(settings, "KH_MAX_SECTION_DOCS", 3))
+        max_section_chars = int(getattr(settings, "KH_MAX_SECTION_CHARS", 6000))
+
+        # 按首次出现顺序收集待展开的整节文档 id
+        sec_ids: list[str] = []
+        for doc in docs:
+            sid = (doc.metadata or {}).get("section_doc_id")
+            if sid and sid not in sec_ids:
+                sec_ids.append(sid)
+        sec_ids = sec_ids[:max_section_docs]
+        if not sec_ids:
+            return docs
+
+        try:
+            sec_map = {sd.doc_id: sd for sd in self.DS.get(sec_ids)}
+        except Exception as exc:  # noqa: BLE001 - 扩展失败绝不影响检索
+            print(f"[section] docstore fetch failed, skip expansion: {exc}")
+            return docs
+
+        # 只展开长度在上限内的整节；超长节保留原分块，避免上下文爆炸
+        usable = {
+            sid
+            for sid in sec_ids
+            if sid in sec_map and 0 < len(sec_map[sid].text or "") <= max_section_chars
+        }
+        if not usable:
+            return docs
+
+        expanded: set[str] = set()
+        result: list[RetrievedDocument] = []
+        for doc in docs:
+            sid = (doc.metadata or {}).get("section_doc_id")
+            if sid not in usable:
+                result.append(doc)
+                continue
+            if sid in expanded:
+                # 同一节的其它分块已被首个整节文档代表，丢弃以免重复证据
+                continue
+            expanded.add(sid)
+            sec = sec_map[sid]
+            metadata = dict(sec.metadata or {})
+            # 带上原分块的定位信息，PDF 高亮 / 页码展示不受影响
+            for key in ("page_label", "thumbnail_doc_id"):
+                if key in (doc.metadata or {}):
+                    metadata.setdefault(key, doc.metadata[key])
+            metadata["is_section_expansion"] = True
+            result.append(
+                RetrievedDocument(
+                    text=sec.text, metadata=metadata, id_=sec.doc_id
+                )
+            )
+        print(f"[section] expanded {len(expanded)} section(s)")
+        return result
 
     @classmethod
     def get_user_settings(cls) -> dict:
@@ -380,6 +448,7 @@ class IndexPipeline(BaseComponent):
 
         # 上下文增强：给每个 chunk 补“文档摘要 + 章节卡片”，
         # 卡片和原文一起进向量库与全文索引（见 contextual.py）。
+        full_text = ""
         if self.contextualizer is not None and all_chunks:
             full_text = "\n".join(doc.text for doc in text_docs)
             all_chunks = self.contextualizer(
@@ -391,6 +460,12 @@ class IndexPipeline(BaseComponent):
             page_label = chunk.metadata.get("page_label", None)
             if page_label and page_label in page_label_to_thumbnail:
                 chunk.metadata["thumbnail_doc_id"] = page_label_to_thumbnail[page_label]
+
+        # 章节扩展：给"被切碎的多块章节"生成整节原文文档，只写 docstore，
+        # 不进向量库、不计入 chunk 数（Index 用 relation_type="section"）。
+        # 检索命中其中任意一块时，用整节原文替换该节的分散块（见 run()）。
+        if getattr(settings, "KH_SECTION_EXPANSION", True) and all_chunks:
+            self._write_section_docs(all_chunks, full_text, file_id, file_name)
 
         to_index_chunks = all_chunks + non_text_docs + thumbnail_docs
 
@@ -432,6 +507,75 @@ class IndexPipeline(BaseComponent):
 
         print("indexing step took", time.time() - s_time)
         return n_chunks
+
+    def _write_section_docs(self, chunks, full_text, file_id, file_name) -> int:
+        """为"同一节被切成多块"的章节生成整节原文文档，只写 docstore。
+
+        只对覆盖 2 块及以上的章节建整节文档（单块章节本身已含全节，
+        且带上下文卡片，不需要扩展）。命中块在检索阶段用整节原文替换
+        （见 DocumentRetrievalPipeline.run）。这些文档不进向量库、不参与
+        embedding，Index 表用 relation_type="section"，因此不影响 chunk 计数。
+        """
+        if not full_text:
+            return 0
+
+        max_chars = int(getattr(settings, "KH_MAX_SECTION_CHARS", 6000))
+        groups: dict[tuple[int, int], list] = defaultdict(list)
+        for chunk in chunks:
+            md = chunk.metadata or {}
+            start, end = md.get("section_start"), md.get("section_end")
+            if start is None or end is None:
+                continue
+            groups[(int(start), int(end))].append(chunk)
+
+        section_docs = []
+        index_rows = []
+        made = 0
+        for (start, end), group in groups.items():
+            if len(group) < 2:
+                continue
+            body = full_text[start:end].strip()
+            if not body or len(body) > max_chars:
+                continue
+            sec_id = sha256(
+                f"{file_id}|{start}|{end}".encode("utf-8")
+            ).hexdigest()
+            section_docs.append(
+                Document(
+                    text=body,
+                    metadata={
+                        "type": "section",
+                        "file_id": file_id,
+                        "file_name": file_name,
+                        "name": file_name,
+                        "section_id": sec_id,
+                        "section_title": group[0].metadata.get("section_title", ""),
+                    },
+                )
+            )
+            index_rows.append(sec_id)
+            for chunk in group:
+                chunk.metadata["section_doc_id"] = sec_id
+            made += 1
+
+        if not section_docs:
+            return 0
+
+        # 只进 docstore：refresh_indices=False，交给建库末尾统一刷新全文索引
+        self.DS.add(section_docs, ids=index_rows, refresh_indices=False)
+        with Session(engine) as session:
+            rows = [
+                self.Index(
+                    source_id=file_id,
+                    target_id=sec_id,
+                    relation_type="section",
+                )
+                for sec_id in index_rows
+            ]
+            session.add_all(rows)
+            session.commit()
+        print(f"[section] {file_name}: wrote {made} whole-section docs")
+        return made
 
     def handle_chunks_docstore(self, chunks, file_id):
         """Run chunks"""
@@ -597,6 +741,9 @@ class IndexPipeline(BaseComponent):
                 if each[0].relation_type == "vector":
                     vs_ids.append(each[0].target_id)
                 elif each[0].relation_type == "document":
+                    ds_ids.append(each[0].target_id)
+                elif each[0].relation_type == "section":
+                    # 整节扩展文档只存在于 docstore
                     ds_ids.append(each[0].target_id)
                 session.delete(each[0])
             session.commit()

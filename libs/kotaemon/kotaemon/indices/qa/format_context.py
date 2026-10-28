@@ -1,4 +1,5 @@
 import html
+import re
 from functools import partial
 
 import tiktoken
@@ -30,6 +31,26 @@ class PrepareEvidencePipeline(BaseComponent):
         images = []
         table_found = 0
         evidence_modes = []
+        evidence_map: dict[str, dict] = {}
+        seen_content: set[str] = set()
+        eid = 0
+
+        def add_block(text: str, doc, source: str, kind: str) -> bool:
+            """Append one evidence block with a stable [E#] id; skip exact duplicates."""
+            nonlocal evidence, eid
+            text = (text or "").replace("\n", " ").strip()
+            if not text or text in seen_content:
+                return False
+            seen_content.add(text)
+            eid += 1
+            tag = f"E{eid}"
+            evidence_map[tag] = {
+                "doc_id": doc.doc_id,
+                "file_name": doc.metadata.get("file_name", ""),
+                "text": text,
+            }
+            evidence += f"<br><b>[{tag}] {kind} from {source}: </b> {text} \n<br>"
+            return True
 
         evidence_trim_func = (
             self.trim_func
@@ -58,20 +79,16 @@ class PrepareEvidencePipeline(BaseComponent):
                     retrieved_content = retrieved_item.metadata.get(
                         "table_origin", retrieved_item.text
                     )
-                    if retrieved_content not in evidence:
+                    if add_block(retrieved_content, retrieved_item, source, "Table"):
                         table_found += 1
-                        evidence += (
-                            f"<br><b>Table from {source}</b>\n"
-                            + retrieved_content
-                            + "\n<br>"
-                        )
             elif retrieved_item.metadata.get("type", "") == "chatbot":
                 evidence_modes.append(EVIDENCE_MODE_CHATBOT)
                 retrieved_content = retrieved_item.metadata["window"]
-                evidence += (
-                    f"<br><b>Chatbot scenario from {filename} (Row {page})</b>\n"
-                    + retrieved_content
-                    + "\n<br>"
+                add_block(
+                    retrieved_content,
+                    retrieved_item,
+                    f"{filename} (Row {page})",
+                    "Chatbot scenario",
                 )
             elif retrieved_item.metadata.get("type", "") == "image":
                 evidence_modes.append(EVIDENCE_MODE_FIGURE)
@@ -89,13 +106,7 @@ class PrepareEvidencePipeline(BaseComponent):
                     retrieved_content = retrieved_item.metadata["window"]
                 else:
                     retrieved_content = retrieved_item.text
-                retrieved_content = retrieved_content.replace("\n", " ")
-                if retrieved_content not in evidence:
-                    evidence += (
-                        f"<br><b>Content from {source}: </b> "
-                        + retrieved_content
-                        + " \n<br>"
-                    )
+                add_block(retrieved_content, retrieved_item, source, "Content")
 
         # resolve evidence mode
         evidence_mode = EVIDENCE_MODE_TEXT
@@ -110,5 +121,13 @@ class PrepareEvidencePipeline(BaseComponent):
             texts = evidence_trim_func([Document(text=evidence)])
             evidence = texts[0].text
             print("len (trimmed)", len(evidence))
+            # 截断后把证据映射收窄到仍可见的 [E#]，否则引用校验会拿不存在的证据
+            visible = {f"E{n}" for n in re.findall(r"\[E(\d+)\]", evidence)}
+            evidence_map = {
+                tag: value for tag, value in evidence_map.items() if tag in visible
+            }
 
-        return Document(content=(evidence_mode, evidence, images))
+        return Document(
+            content=(evidence_mode, evidence, images),
+            metadata={"evidence_map": evidence_map},
+        )

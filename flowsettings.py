@@ -100,6 +100,27 @@ FILE_INDEX_PIPELINE_CONTEXTUAL = config(
 )
 FILE_INDEX_CONTEXTUAL_WORKERS = 4
 
+# 多查询检索：规划器把多实体/对比问题拆成 1~3 条子查询，分别检索后合并。
+# 这些开关走 .env，不写 Settings 表，避免 44 键整体替换导致的 KeyError。
+KH_MULTI_QUERY = config("KH_MULTI_QUERY", default=True, cast=bool)
+KH_MAX_SUB_QUERIES = int(config("KH_MAX_SUB_QUERIES", default=3))
+KH_MIN_DOCS_PER_SUBQUERY = int(config("KH_MIN_DOCS_PER_SUBQUERY", default=1))
+KH_MAX_TOTAL_DOCS = int(config("KH_MAX_TOTAL_DOCS", default=12))
+
+# 有据回答：证据块编号 + 引用程序校验；默认开，可用 .env 关闭。
+KH_ANSWER_VERIFY = config("KH_ANSWER_VERIFY", default=True, cast=bool)
+# 校验器默认走确定性 n-gram 覆盖率校验（不调 LLM，避免超时拖慢回答）。
+# 结论句的字符 n-gram 有多大比例落在证据里才算"有原文依据"。
+KH_VERIFY_USE_LLM = config("KH_VERIFY_USE_LLM", default=False, cast=bool)
+KH_VERIFY_MIN_COVERAGE = float(config("KH_VERIFY_MIN_COVERAGE", default=0.6, cast=float))
+KH_VERIFY_NGRAM = int(config("KH_VERIFY_NGRAM", default=2))
+KH_VERIFY_MAX_EVIDENCE = int(config("KH_VERIFY_MAX_EVIDENCE", default=4000))
+
+# 章节扩展：命中章节后补全整节（需要重建索引生成 section 文档）。
+KH_SECTION_EXPANSION = config("KH_SECTION_EXPANSION", default=True, cast=bool)
+KH_MAX_SECTION_DOCS = int(config("KH_MAX_SECTION_DOCS", default=3))
+KH_MAX_SECTION_CHARS = int(config("KH_MAX_SECTION_CHARS", default=6000))
+
 # doc directory
 KH_DOC_DIR = this_dir / "docs"
 

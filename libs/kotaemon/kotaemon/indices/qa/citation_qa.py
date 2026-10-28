@@ -69,6 +69,18 @@ DEFAULT_QA_CHATBOT_PROMPT = (
     "Answer:"
 )  # noqa
 
+# 有据回答的运行期附加约束（不改动 Settings 表里的 qa_prompt）。
+# 证据块已经带 [E#] 编号；模型必须把结论锚到证据上。
+GROUNDING_INSTRUCTION = (
+    "回答必须严格基于下面给出的证据，禁止凭自己的知识补全。\n"
+    "1. 每条结论都引用证据编号，格式如 [E1]；\n"
+    "2. 每条结论至少有一个 [E#]；\n"
+    "3. 证据里没有的内容直接说“资料里没有说明”；\n"
+    "4. 引用必须是证据原文的连续片段，不要改写；\n"
+    "5. 如果问题包含多个实体/方面（如多个学科、多个年龄段、对比双方），"
+    "每个方面都要单独回答，不要遗漏任何一个。"
+)
+
 DEFAULT_QA_FIGURE_PROMPT = (
     "Use the given context: texts, tables, and figures below to answer the question. "
     "If you don't know the answer, just say that you don't know. "
@@ -113,6 +125,10 @@ class AnswerWithContextPipeline(BaseComponent):
     enable_citation: bool = False
     enable_mindmap: bool = False
     enable_citation_viz: bool = False
+
+    # 有据回答：把结论锚定到证据编号 [E#]；校验由 verification.py 单独做。
+    strict_grounding: bool = False
+    grounding_instruction: str = GROUNDING_INSTRUCTION
 
     system_prompt: str = ""
     lang: str = "English"  # support English and Japanese
@@ -232,8 +248,13 @@ class AnswerWithContextPipeline(BaseComponent):
         logprobs = []
 
         messages = []
-        if self.system_prompt:
-            messages.append(SystemMessage(content=self.system_prompt))
+        system_prompt = self.system_prompt
+        if self.strict_grounding:
+            system_prompt = (
+                system_prompt + "\n\n" + self.grounding_instruction
+            ).strip()
+        if system_prompt:
+            messages.append(SystemMessage(content=system_prompt))
 
         for human, ai in history[-self.n_last_interactions :]:
             messages.append(HumanMessage(content=human))
@@ -288,6 +309,7 @@ class AnswerWithContextPipeline(BaseComponent):
                 "mindmap": mindmap,
                 "citation": citation,
                 "qa_score": qa_score,
+                "evidence_map": kwargs.get("evidence_map", {}),
             },
         )
 

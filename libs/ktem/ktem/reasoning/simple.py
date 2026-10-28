@@ -1,7 +1,7 @@
 import logging
 import threading
 from textwrap import dedent
-from typing import Generator
+from typing import Any, Generator
 
 from decouple import config
 from ktem.embeddings.manager import embedding_models_manager as embeddings
@@ -10,9 +10,11 @@ from ktem.reasoning.prompt_optimization import (
     DecomposeQuestionPipeline,
     RewriteQuestionPipeline,
 )
+from ktem.reasoning.prompt_optimization.multi_query import MultiQueryPlanner
 from ktem.utils.render import Render
 from ktem.utils.visualize_cited import CreateCitationVizPipeline
 from plotly.io import to_json
+from theflow.settings import settings as flowsettings
 
 from kotaemon.base import (
     AIMessage,
@@ -31,6 +33,7 @@ from kotaemon.indices.qa.citation_qa import (
 from kotaemon.indices.qa.citation_qa_inline import AnswerWithInlineCitation
 from kotaemon.indices.qa.format_context import PrepareEvidencePipeline
 from kotaemon.indices.qa.utils import replace_think_tag_with_details
+from kotaemon.indices.qa.verification import AnswerCitationVerifier
 from kotaemon.llms import ChatLLM
 
 from ..utils import SUPPORTED_LANGUAGE_MAP
@@ -92,6 +95,16 @@ class FullQAPipeline(BaseReasoning):
     # configuration parameters
     trigger_context: int = 150
     use_rewrite: bool = False
+
+    # 多查询检索：开关和预算都从 flowsettings 读，避免新增 Settings 键
+    query_planner: MultiQueryPlanner | None = None
+    use_multi_query: bool = False
+    min_docs_per_subquery: int = 1
+    max_total_docs: int = 12
+
+    # 有据回答：程序校验每条结论是否锚到证据原文（开关在 flowsettings）
+    answer_verifier: Any = None
+    verify_answers: bool = False
 
     retrievers: list[BaseComponent]
 
@@ -163,6 +176,114 @@ class FullQAPipeline(BaseReasoning):
 
         return docs, info
 
+    def retrieve_multi(
+        self, message: str, history: list
+    ) -> tuple[list[RetrievedDocument], list[Document]]:
+        """多查询检索：原问题 + LLM 子查询，合并去重后返回一份 docs。
+
+        与 ``retrieve`` 的区别只在“检索哪些 query、怎么合并”；
+        返回结构、info 通道、后续 evidence/citation 完全一致。
+        """
+        queries = [message]
+        if self.query_planner is not None:
+            planned = self.query_planner(message)
+            if planned:
+                queries = planned
+        if queries and queries[0] != message:
+            queries = [message] + [q for q in queries if q != message]
+
+        retriever_nodes = [
+            self._prepare_child(retriever, f"retriever_{idx}")
+            for idx, retriever in enumerate(self.retrievers)
+        ]
+
+        per_query: dict[str, list[RetrievedDocument]] = {}
+        plot_docs: list[Document] = []
+        for query in queries:
+            query_docs: list[RetrievedDocument] = []
+            seen_ids = set()
+            for node in retriever_nodes:
+                for doc in node(text=query):
+                    if doc.metadata.get("type", "") == "plot":
+                        plot_docs.append(doc)
+                        continue
+                    if doc.doc_id in seen_ids:
+                        continue
+                    seen_ids.add(doc.doc_id)
+                    query_docs.append(doc)
+            per_query[query] = query_docs
+
+        # 跨 query 用 RRF 融合；同一 query 内按 retriever 顺序排名。
+        rrf: dict[str, dict] = {}
+        for query in queries:
+            for rank, doc in enumerate(per_query.get(query, []), start=1):
+                entry = rrf.setdefault(
+                    doc.doc_id, {"doc": doc, "score": 0.0, "queries": set()}
+                )
+                entry["score"] += 1.0 / (60 + rank)
+                entry["queries"].add(query)
+
+        budget = max(1, self.max_total_docs)
+        selected_ids: list[str] = []
+        selected_set: set[str] = set()
+        selected_files: set[str] = set()
+
+        def take(doc) -> bool:
+            if doc.doc_id in selected_set or len(selected_ids) >= budget:
+                return False
+            selected_set.add(doc.doc_id)
+            selected_ids.append(doc.doc_id)
+            selected_files.add((doc.metadata or {}).get("file_name", ""))
+            return True
+
+        # 原问题结果优先，保证上下文截断时主查询不被挤掉。
+        for doc in per_query.get(queries[0], [])[:budget]:
+            take(doc)
+
+        # 每个子查询至少保留 min_docs_per_subquery 条，并优先选“还没出现过的文件”，
+        # 解决“三科里只召回了语文和数学”这种覆盖偏差。
+        missing_queries = []
+        for query in queries[1:]:
+            picked = 0
+            quota = max(1, self.min_docs_per_subquery)
+            for doc in per_query.get(query, []):
+                if picked >= quota:
+                    break
+                file_name = (doc.metadata or {}).get("file_name", "")
+                if file_name in selected_files:
+                    continue
+                if take(doc):
+                    picked += 1
+            # 第二轮：如果所有候选文件都已经被别的子查询占了，就按原顺序补足配额
+            if picked < quota:
+                for doc in per_query.get(query, []):
+                    if picked >= quota:
+                        break
+                    if take(doc):
+                        picked += 1
+            if picked == 0:
+                missing_queries.append(query)
+
+        # 剩余名额按 RRF 分数补满。
+        for entry in sorted(rrf.values(), key=lambda item: item["score"], reverse=True):
+            take(entry["doc"])
+
+        docs = [rrf[doc_id]["doc"] for doc_id in selected_ids]
+        info = [
+            Document(
+                channel="info",
+                content=Render.collapsible_with_header(doc, open_collapsible=True),
+            )
+            for doc in docs
+        ] + [
+            Document(channel="plot", content=doc.metadata.get("data", ""))
+            for doc in plot_docs
+        ]
+
+        print(f"[multi-query] queries={queries}")
+        print(f"[multi-query] selected={len(docs)} missing={missing_queries}")
+        return docs, info
+
     def prepare_mindmap(self, answer) -> Document | None:
         mindmap = answer.metadata["mindmap"]
         if mindmap:
@@ -220,6 +341,28 @@ class FullQAPipeline(BaseReasoning):
 
         return plot_content
 
+    @staticmethod
+    def _verification_html(stats: dict) -> str:
+        if not stats or stats.get("skipped"):
+            return ""
+        total = stats.get("total_claims", 0)
+        verified = stats.get("verified_claims", 0)
+        rate = stats.get("verified_rate")
+        method = stats.get("verification_method", "deterministic")
+        method_label = "n-gram 覆盖率" if method == "deterministic" else "结论抽取"
+        lines = [f"<h5><b>引用校验</b>（{method_label}）</h5>"]
+        if total:
+            lines.append(f"<p>{verified}/{total} 条结论能在证据原文中对应（{rate:.0%}）。</p>")
+        else:
+            lines.append("<p>没有可校验的结论。</p>")
+        unverified = stats.get("unverified") or []
+        if unverified:
+            lines.append("<p>未在证据中找到对应表述：</p><ul>")
+            for claim in unverified[:5]:
+                lines.append(f"<li>{claim}</li>")
+            lines.append("</ul>")
+        return "".join(lines)
+
     def show_citations_and_addons(self, answer, docs, question):
         # show the evidence
         with_citation, without_citation = self.answering_pipeline.prepare_citations(
@@ -273,6 +416,15 @@ class FullQAPipeline(BaseReasoning):
             if without_citation:
                 yield from without_citation
 
+            # 有据回答：程序校验每条结论是否真的锚到证据原文
+            if self.verify_answers and self.answer_verifier is not None:
+                evidence_map = answer.metadata.get("evidence_map", {})
+                stats = self.answer_verifier(answer.text or "", evidence_map)
+                yield Document(
+                    channel="info",
+                    content=self._verification_html(stats),
+                )
+
     async def ainvoke(  # type: ignore
         self, message: str, conv_id: str, history: list, **kwargs  # type: ignore
     ) -> Document:  # type: ignore
@@ -288,11 +440,16 @@ class FullQAPipeline(BaseReasoning):
 
         print(f"Retrievers {self.retrievers}")
         # should populate the context
-        docs, infos = self.retrieve(message, history)
+        if self.use_multi_query and self.query_planner is not None:
+            docs, infos = self.retrieve_multi(message, history)
+        else:
+            docs, infos = self.retrieve(message, history)
         print(f"Got {len(docs)} retrieved documents")
         yield from infos
 
-        evidence_mode, evidence, images = self.evidence_pipeline(docs).content
+        evidence_doc = self.evidence_pipeline(docs)
+        evidence_mode, evidence, images = evidence_doc.content
+        evidence_map = (evidence_doc.metadata or {}).get("evidence_map", {})
 
         def generate_relevant_scores():
             nonlocal docs
@@ -312,6 +469,7 @@ class FullQAPipeline(BaseReasoning):
             evidence_mode=evidence_mode,
             images=images,
             conv_id=conv_id,
+            evidence_map=evidence_map,
             **kwargs,
         )
 
@@ -353,6 +511,27 @@ class FullQAPipeline(BaseReasoning):
         llm_name = settings.get(f"{prefix}.llm", None)
         llm = llms.get(llm_name, llms.get_default())
 
+        # 多查询检索：机制在 reasoning 层，LLM 复用回答模型；开关走 flowsettings
+        use_multi_query = getattr(flowsettings, "KH_MULTI_QUERY", True)
+        pipeline.use_multi_query = use_multi_query
+        pipeline.max_total_docs = int(getattr(flowsettings, "KH_MAX_TOTAL_DOCS", 12))
+        pipeline.min_docs_per_subquery = int(
+            getattr(flowsettings, "KH_MIN_DOCS_PER_SUBQUERY", 1)
+        )
+        planner = MultiQueryPlanner(
+            enabled=use_multi_query,
+            max_sub_queries=int(getattr(flowsettings, "KH_MAX_SUB_QUERIES", 3)),
+        )
+        planner.llm = llm
+        pipeline.query_planner = planner
+
+        # 有据回答：提示模型把结论锚到 [E#]，并准备校验器
+        verify_answers = getattr(flowsettings, "KH_ANSWER_VERIFY", True)
+        pipeline.verify_answers = verify_answers
+        verifier = AnswerCitationVerifier(enabled=verify_answers)
+        verifier.llm = llm
+        pipeline.answer_verifier = verifier
+
         # prepare evidence pipeline configuration
         evidence_pipeline = pipeline.evidence_pipeline
         evidence_pipeline.max_context_length = max_context_length_setting
@@ -379,6 +558,7 @@ class FullQAPipeline(BaseReasoning):
         answer_pipeline.lang = SUPPORTED_LANGUAGE_MAP.get(
             settings["reasoning.lang"], "English"
         )
+        answer_pipeline.strict_grounding = verify_answers
 
         pipeline.add_query_context.llm = llm
         pipeline.add_query_context.n_last_interactions = settings[

@@ -281,6 +281,11 @@ class ContextualChunker(BaseComponent):
                     "sec", file_name, title, body[: self.max_section_chars]
                 )
                 section_card = section_cards.get(key, "")
+                # 章节扩展用：记下这一块属于哪一节以及整节在原文里的字符区间，
+                # 建库时据此生成“整节原文”文档（见 pipelines.handle_docs）。
+                chunk.metadata["section_title"] = title
+                chunk.metadata["section_start"] = start
+                chunk.metadata["section_end"] = end
 
             body = chunk.text or ""
             if sections:
