@@ -116,6 +116,16 @@ KH_VERIFY_MIN_COVERAGE = float(config("KH_VERIFY_MIN_COVERAGE", default=0.6, cas
 KH_VERIFY_NGRAM = int(config("KH_VERIFY_NGRAM", default=2))
 KH_VERIFY_MAX_EVIDENCE = int(config("KH_VERIFY_MAX_EVIDENCE", default=4000))
 
+# 引用校验：跳过缺口声明这类元陈述（“资料中没有专门针对 X 的内容”）。
+# 关掉则退回旧行为（把声明句也当结论校验，通过率会凭空变低）。
+KH_VERIFY_SKIP_META = config("KH_VERIFY_SKIP_META", default=True, cast=bool)
+
+# 证据块头是否带“｜章节：X”。它是覆盖判定的依据之一，但也会改变发给模型的
+# prompt；关掉后（配合 KH_SLOT_CHECK/KH_ABSENCE_DECLARE 一起关）与 R12 字节级一致。
+KH_EVIDENCE_SECTION_HEADER = config(
+    "KH_EVIDENCE_SECTION_HEADER", default=True, cast=bool
+)
+
 # 章节扩展：命中章节后补全整节（需要重建索引生成 section 文档）。
 KH_SECTION_EXPANSION = config("KH_SECTION_EXPANSION", default=True, cast=bool)
 KH_MAX_SECTION_DOCS = int(config("KH_MAX_SECTION_DOCS", default=3))
@@ -125,6 +135,24 @@ KH_MAX_SECTION_CHARS = int(config("KH_MAX_SECTION_CHARS", default=6000))
 # 其它学科"的证据整条丢弃，从源头杜绝跨学科串料。问题没点名学科则不启用（不误伤
 # 对比类/综合类问题）。开关走 .env，不写 Settings 表。
 KH_DISCIPLINE_FILTER = config("KH_DISCIPLINE_FILTER", default=True, cast=bool)
+
+# 要素覆盖判定：把问题拆成 slot（主体/属性/约束），逐条证据判断是否同时满足，
+# 输出 full / partial / none 三态。解决"问细答粗"——问古诗词资源、语料里只有
+# 语文资源时，证据看似相关、实际只覆盖一半，靠提示词治不了。
+# 判定本身不调 LLM（只有槽位抽取调一次），失败一律回退原行为。
+KH_SLOT_CHECK = config("KH_SLOT_CHECK", default=True, cast=bool)
+# 槽位抽取的 LLM 调用开关；关掉则只用确定性抽取（砍功能词取名词片段）。
+KH_SLOT_USE_LLM = config("KH_SLOT_USE_LLM", default=True, cast=bool)
+KH_SLOT_MAX_SUBJECTS = int(config("KH_SLOT_MAX_SUBJECTS", default=3))
+# 主体匹配阈值：字面 2-gram 覆盖率，使"古诗词"与原文"古诗文"能判为同一主体。
+KH_SLOT_GRAM_MATCH = float(config("KH_SLOT_GRAM_MATCH", default=0.5, cast=float))
+# 槽位抽取线程的等待上限（秒）。超时就不做判定（跳过而非补抽）——
+# LLM 端点半开时，无上限的等待会把整条回答一起挂住。
+KH_SLOT_TIMEOUT = float(config("KH_SLOT_TIMEOUT", default=6.0, cast=float))
+
+# 缺口声明：判定为 partial 时，答案开头必须先说明"资料中没有专门针对 X 的内容"。
+# 先在证据头部注入范围说明（让模型自己措辞），再程序兜底插入（保证一定出现）。
+KH_ABSENCE_DECLARE = config("KH_ABSENCE_DECLARE", default=True, cast=bool)
 
 # doc directory
 KH_DOC_DIR = this_dir / "docs"
@@ -402,6 +430,22 @@ KH_RERANKINGS["cohere"] = {
     "default": True,
 }
 
+# Local cross-encoder reranker (ONNX via fastembed, no torch / no API key).
+# Model is cached under ktem_app_data/huggingface, same place as the embedding.
+# Not the default: the retriever falls back to "cohere" unless an index pins
+# `reranking` in its config or this one is explicitly marked default.
+KH_RERANKINGS["bge-reranker-base"] = {
+    "spec": {
+        "__type__": "kotaemon.rerankings.FastEmbedReranking",
+        "model_name": "BAAI/bge-reranker-base",
+        "cache_dir": str(KH_APP_DATA_DIR / "huggingface"),
+        # 模型已预下载；local_files_only 保证每次启动都读缓存，不去联网
+        # （本机代理 127.0.0.1:7897 常常不在，联网会重试到失败）。
+        "local_files_only": True,
+    },
+    "default": False,
+}
+
 KH_REASONINGS = [
     "ktem.reasoning.simple.FullQAPipeline",
     "ktem.reasoning.simple.FullDecomposeQAPipeline",
@@ -445,8 +489,8 @@ SETTINGS_REASONING = {
 
 USE_GLOBAL_GRAPHRAG = config("USE_GLOBAL_GRAPHRAG", default=True, cast=bool)
 USE_NANO_GRAPHRAG = config("USE_NANO_GRAPHRAG", default=False, cast=bool)
-USE_LIGHTRAG = config("USE_LIGHTRAG", default=True, cast=bool)
-USE_MS_GRAPHRAG = config("USE_MS_GRAPHRAG", default=True, cast=bool)
+USE_LIGHTRAG = config("USE_LIGHTRAG", default=False, cast=bool)
+USE_MS_GRAPHRAG = config("USE_MS_GRAPHRAG", default=False, cast=bool)
 
 GRAPHRAG_INDEX_TYPES = []
 

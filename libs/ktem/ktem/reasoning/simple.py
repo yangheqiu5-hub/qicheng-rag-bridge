@@ -1,5 +1,6 @@
 import logging
 import threading
+import time
 from textwrap import dedent
 from typing import Any, Generator
 
@@ -11,6 +12,7 @@ from ktem.reasoning.prompt_optimization import (
     RewriteQuestionPipeline,
 )
 from ktem.reasoning.prompt_optimization.multi_query import MultiQueryPlanner
+from ktem.reasoning.prompt_optimization.slots import SlotPlanner
 from ktem.utils.render import Render
 from ktem.utils.visualize_cited import CreateCitationVizPipeline
 from plotly.io import to_json
@@ -31,15 +33,28 @@ from kotaemon.indices.qa.citation_qa import (
     AnswerWithContextPipeline,
 )
 from kotaemon.indices.qa.citation_qa_inline import AnswerWithInlineCitation
-from kotaemon.indices.qa.format_context import PrepareEvidencePipeline
+from kotaemon.indices.qa.format_context import PrepareEvidencePipeline, format_scope_note
 from kotaemon.indices.qa.utils import replace_think_tag_with_details
 from kotaemon.indices.qa.verification import AnswerCitationVerifier
 from kotaemon.llms import ChatLLM
 
 from ..utils import SUPPORTED_LANGUAGE_MAP
 from .base import BaseReasoning
+from .coverage import (
+    ABSENCE_MARKERS,
+    COVERAGE_PARTIAL,
+    EvidenceCoverage,
+    build_absence_sentence,
+    build_scope_note,
+)
 
 logger = logging.getLogger(__name__)
+
+# 模型已经自己说了缺口时不再程序插入，避免同一句话出现两遍。
+# 词表只有一处：coverage.ABSENCE_MARKERS（评测侧的行为判定也用同一张表）。
+# 只看答案开头这一段：声明句是开头语，全文搜会把中间“没有相关数据”这种
+# 正常结论也当成已声明，直接吃掉兜底保险。
+_DECLARATION_SCAN_CHARS = 200
 
 
 # ── 学科过滤：从章节标题判定学科，杜绝跨学科串料 ─────────────────────────
@@ -148,6 +163,12 @@ class FullQAPipeline(BaseReasoning):
     answer_verifier: Any = None
     verify_answers: bool = False
 
+    # 要素覆盖判定：问题要素是否被单条证据同时满足（full/partial/none）
+    slot_planner: Any = None
+    coverage_judge: Any = None
+    check_slots: bool = False
+    declare_absence: bool = False
+
     retrievers: list[BaseComponent]
 
     evidence_pipeline: PrepareEvidencePipeline = PrepareEvidencePipeline.withx()
@@ -185,6 +206,72 @@ class FullQAPipeline(BaseReasoning):
             print(f"[discipline] asked={asked} dropped {dropped} off-subject doc(s)")
             return kept
         return docs
+
+    def _judge_coverage(
+        self, message: str, evidence_map: dict, slots: dict | None = None
+    ) -> dict:
+        """问题要素 → 单条证据内联合满足 → full/partial/none。
+
+        只做判定，不改答案：判定结果写 metadata + 日志。任何异常都只打一行
+        日志并返回空结果，绝不阻断回答（与多查询/引用校验的失败策略一致）。
+        ``slots`` 传入时直接用（与检索并行抽好的槽位），不再重复调 LLM。
+        """
+        if not self.check_slots or self.coverage_judge is None or not evidence_map:
+            return {}
+        # 槽位没抽出来（超时/失败/开关关闭）就当作空槽位，判定结果为 skipped。
+        # 绝不在主线程里补抽一次：那只是把超时从“并行窗口”挪到“首字前”，
+        # 依旧会挂住整条回答（见 _start_slot_planning 的超时说明）。
+        slots = slots or {}
+        try:
+            verdict = self.coverage_judge(slots, evidence_map) or {}
+        except Exception as exc:  # noqa: BLE001 - 判定失败必须回退原行为
+            print(f"[slot] coverage judge failed, skip: {exc}")
+            return {}
+        logger.debug(
+            "[slot] slots=%s status=%s missing=%s scope=%s",
+            verdict.get("slots"),
+            verdict.get("status"),
+            verdict.get("missing"),
+            verdict.get("usable_scope"),
+        )
+        return verdict
+
+    def _start_slot_planning(self, message: str):
+        """把槽位抽取放到检索的同一个时间窗里跑。
+
+        抽取要多一次 LLM 调用，串行排队会直接加在首字延迟上（实测 +4.2s，
+        超过 1.5s 预算）；而检索本身要几秒，两边并行后增量基本被吃掉。
+        返回一个 ``(thread, holder)``，调用方 ``join`` 后取 ``holder["slots"]``。
+        """
+        if not self.check_slots or self.slot_planner is None:
+            return None, {}
+        holder: dict = {}
+
+        def run() -> None:
+            # 记下抽取自己的耗时：增量 = max(0, 抽取 - 检索)，没这两项就只剩
+            # “整批 A/B 差”可看，而端到端时延的噪声比增量本身还大。
+            started = time.time()
+            try:
+                holder["slots"] = self.slot_planner(message)
+            except Exception as exc:  # noqa: BLE001 - 抽取失败只是不判定
+                print(f"[slot] planner failed, skip: {exc}")
+            finally:
+                holder["duration"] = time.time() - started
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, holder
+
+    def _declaration_for(self, verdict: dict, answer_text: str) -> str:
+        """缺口语义已由模型自己表达时不重复插入，否则返回程序拼装好的声明句。"""
+        if not verdict or verdict.get("status") != COVERAGE_PARTIAL:
+            return ""
+        if not self.declare_absence:
+            return ""
+        text = (answer_text or "")[:_DECLARATION_SCAN_CHARS]
+        if any(marker in text for marker in ABSENCE_MARKERS):
+            return ""
+        return build_absence_sentence(verdict)
 
     def retrieve(
         self, message: str, history: list
@@ -509,17 +596,47 @@ class FullQAPipeline(BaseReasoning):
             print("Rewrite result", message)
 
         print(f"Retrievers {self.retrievers}")
+        # 槽位抽取与检索并行：见 _start_slot_planning 里的时延说明
+        slot_thread, slot_holder = self._start_slot_planning(message)
+        search_started = time.time()
         # should populate the context
         if self.use_multi_query and self.query_planner is not None:
             docs, infos = self.retrieve_multi(message, history)
         else:
             docs, infos = self.retrieve(message, history)
+        # 检索耗时要在 join 之前取：join 之后取会把“等槽位”的时间也算进检索。
+        search_cost = time.time() - search_started
         print(f"Got {len(docs)} retrieved documents")
         yield from infos
 
         evidence_doc = self.evidence_pipeline(docs)
         evidence_mode, evidence, images = evidence_doc.content
         evidence_map = (evidence_doc.metadata or {}).get("evidence_map", {})
+
+        # 要素覆盖判定：问题要素是否被单条证据同时满足。
+        # partial 时在证据头部注入范围说明，让模型自己把“资料里没有专门的 X”说出来。
+        # join 必须带超时：LLM 端点半开/限流不返时，无超时的 join 会把整条回答
+        # （首字、检索结果）一起挂住，而 R12 是“检索完就开始生成”。
+        slots: dict = {}
+        if slot_thread is not None:
+            slot_thread.join(timeout=float(getattr(flowsettings, "KH_SLOT_TIMEOUT", 6)))
+            if slot_thread.is_alive():
+                print("[slot] planner timeout, skip coverage judge")
+            slots = slot_holder.get("slots") or {}
+            plan_cost = float(slot_holder.get("duration") or 0.0)
+            print(
+                f"[slot] plan {plan_cost:.1f}s / search {search_cost:.1f}s"
+                f" / net {max(0.0, plan_cost - search_cost):.1f}s"
+            )
+        verdict = self._judge_coverage(message, evidence_map, slots)
+        if (
+            verdict.get("status") == COVERAGE_PARTIAL
+            and self.declare_absence
+            and evidence
+        ):
+            scope_note = build_scope_note(verdict)
+            if scope_note:
+                evidence = f"{format_scope_note(scope_note)}{evidence}"
 
         def generate_relevant_scores():
             nonlocal docs
@@ -543,9 +660,20 @@ class FullQAPipeline(BaseReasoning):
             **kwargs,
         )
 
+        # 缺口声明兜底：模型没自己说，就由程序加在答案最前面。
+        # 必须在 replace_think_tag 和引用校验之前拼，保证界面、校验、报告看到同一份文本。
+        streamed_text = answer.text or ""
+        declaration = self._declaration_for(verdict, streamed_text)
+        if declaration:
+            answer.text = f"{declaration}\n\n{streamed_text}"
+        if answer.metadata is None:
+            answer.metadata = {}
+        answer.metadata["coverage"] = verdict or {}
+        answer.metadata["absence_declared"] = bool(declaration)
+
         # check <think> tag from reasoning models
         processed_answer = replace_think_tag_with_details(answer.text)
-        if processed_answer != answer.text:
+        if processed_answer != streamed_text:
             # clear the chat message and render again
             yield Document(channel="chat", content=None)
             yield Document(channel="chat", content=processed_answer)
@@ -601,6 +729,24 @@ class FullQAPipeline(BaseReasoning):
         verifier = AnswerCitationVerifier(enabled=verify_answers)
         verifier.llm = llm
         pipeline.answer_verifier = verifier
+
+        # 要素覆盖：问题要素 → 单条证据内联合满足 → full/partial/none
+        check_slots = bool(getattr(flowsettings, "KH_SLOT_CHECK", True))
+        slot_planner = SlotPlanner(
+            enabled=check_slots,
+            use_llm=bool(getattr(flowsettings, "KH_SLOT_USE_LLM", True)),
+            max_items=int(getattr(flowsettings, "KH_SLOT_MAX_SUBJECTS", 3)),
+        )
+        slot_planner.llm = llm
+        pipeline.slot_planner = slot_planner
+        pipeline.coverage_judge = EvidenceCoverage(
+            enabled=check_slots,
+            gram_match=float(getattr(flowsettings, "KH_SLOT_GRAM_MATCH", 0.5)),
+        )
+        pipeline.check_slots = check_slots
+        pipeline.declare_absence = bool(
+            getattr(flowsettings, "KH_ABSENCE_DECLARE", True)
+        )
 
         # prepare evidence pipeline configuration
         evidence_pipeline = pipeline.evidence_pipeline
