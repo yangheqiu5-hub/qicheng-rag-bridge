@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import threading
 import time
@@ -51,6 +52,22 @@ from kotaemon.indices.splitters import BaseSplitter, TokenSplitter
 
 from .base import BaseFileIndexIndexing, BaseFileIndexRetriever
 from .contextual import ContextualChunker
+
+# 章节标题里对匹配无用的成分：时长元信息、编号分隔符、标点、markdown 记号。
+# 去掉之后再比字面重叠，否则「8.6 如何规划K12国际路线（视频 03分55秒）」
+# 里的编号和时长会稀释真实重合度。
+_TITLE_NOISE = re.compile(
+    r"[（(]视频[^）)]*[）)]|[\s#*>_·・\-—–~:：,，、.。!！?？\[\]【】()（）]"
+)
+
+
+def _title_grams(text: str) -> set[str]:
+    """中文 2-gram 集合（标题很短，不做分词，2-gram 足够且完全确定性）。"""
+    clean = _TITLE_NOISE.sub("", text or "")
+    if len(clean) < 2:
+        return set()
+    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +195,7 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
         docs = self.vector_retrieval(text=text, top_k=self.top_k, **retrieval_kwargs)
         print("retrieval step took", time.time() - s_time)
         docs = self._expand_sections(docs)
+        docs = self._boost_by_title(text, docs)
 
         if not self.get_extra_table:
             return docs
@@ -290,6 +308,51 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
             )
         print(f"[section] expanded {len(expanded)} section(s)")
         return result
+
+    def _boost_by_title(
+        self, text: str, docs: list[RetrievedDocument]
+    ) -> list[RetrievedDocument]:
+        """标题确定性加权（治 M4：近邻标题在向量空间分不开）。
+
+        「8.6 如何规划K12国际路线」和「8.7 本科路线怎么规划」字面相近、语义相邻，
+        纯向量排序会把 8.7 排到 8.6 前面，答案于是漂到"本科怎么转国际"去。
+        这里改用确定性约束：query 的 2-gram 覆盖率 ≥ 阈值的章节整体前置，
+        其余保持原相对顺序。
+
+        只在字面确实重合时干预（没有任何一块达标 / 全部达标都原样返回），
+        所以它不会给原本排对的结果添乱，也不会改变"证据够不够"的判断。
+        """
+        if not getattr(settings, "KH_TITLE_BOOST", False) or not docs:
+            return docs
+
+        min_ratio = float(getattr(settings, "KH_TITLE_BOOST_MIN", 0.5))
+        query_grams = _title_grams(text)
+        if len(query_grams) < 2:
+            return docs
+
+        scored: list[tuple[float, int, RetrievedDocument]] = []
+        for idx, doc in enumerate(docs):
+            md = doc.metadata or {}
+            # 展开后的整节文档只带 section_title；未展开的分块还有 section_path。
+            # 两个都算进去，父节标题里往往正好含问题原词。
+            grams = _title_grams(
+                f"{md.get('section_title') or ''}{md.get('section_path') or ''}"
+            )
+            ratio = len(query_grams & grams) / len(query_grams) if grams else 0.0
+            md["title_overlap"] = round(ratio, 3)
+            scored.append((ratio, idx, doc))
+
+        hits = [item for item in scored if item[0] >= min_ratio]
+        if not hits or len(hits) == len(scored):
+            return docs
+
+        hits.sort(key=lambda item: (-item[0], item[1]))
+        rest = [item for item in scored if item[0] < min_ratio]
+        print(
+            f"[title] boosted {len(hits)}/{len(scored)} doc(s), "
+            f"best={hits[0][0]:.2f}"
+        )
+        return [doc for _, _, doc in hits + rest]
 
     @classmethod
     def get_user_settings(cls) -> dict:

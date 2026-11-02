@@ -1,4 +1,6 @@
+import html
 import logging
+import re
 import threading
 import time
 from textwrap import dedent
@@ -520,6 +522,81 @@ class FullQAPipeline(BaseReasoning):
             lines.append("</ul>")
         return "".join(lines)
 
+    @staticmethod
+    def _evidence_index_html(answer_text: str, evidence_map: dict) -> str:
+        """把"发给模型的全部证据块"原样列进 Info 面板，每块带 [E#] 编号。
+
+        存在理由（失效模式 M5）：`prepare_citations` 靠"答案句子 ↔ 原文句子"
+        匹配来决定哪块证据进面板。模型只要改写过句子就匹配不上，这块证据会被
+        归进 not_detected 组：面板上看不到它，正文却仍挂着 [E2]，用户根本无法
+        核对，只能怀疑是编的（2026-11 第一版三个错答里，第一个问题就是这么来的）。
+
+        这里不做任何文本匹配：`evidence_map` 是 PrepareEvidencePipeline 生成的
+        权威清单，模型看到过几块就列几块。匹配结果只用来**标注**正文有没有引用，
+        不再决定"是否显示"。
+        """
+        if not evidence_map or not getattr(
+            flowsettings, "KH_EVIDENCE_INDEX", True
+        ):
+            return ""
+
+        def _order(tag: str) -> int:
+            tail = tag[1:] if tag[:1] in "Ee" else tag
+            return int(tail) if tail.isdigit() else 0
+
+        tags = sorted(evidence_map, key=_order)
+        cited = {f"E{n}" for n in re.findall(r"\[E(\d+)\]", answer_text or "")}
+        known = set(tags)
+        missing = sorted(cited - known, key=lambda t: int(t[1:]))
+        hit = len(cited & known)
+
+        # 时长后缀是给课程用的元信息，面板上占位置，去掉再看更清楚
+        def _title(item: dict) -> str:
+            raw = (item.get("section_title") or "").strip()
+            return re.sub(r"\s*[（(]视频[^）)]*[）)]\s*$", "", raw)
+
+        parts = [
+            f"<h5><b>证据清单</b>（共 {len(tags)} 块，本次回答引用 {hit} 块）</h5>"
+            "<p>正文里的 <b>[E#]</b> 与下面编号一一对应。"
+            "本清单不依赖句子匹配，模型看过几块就列几块，因此不会漏块。</p>"
+        ]
+        if missing:
+            parts.append(
+                "<p><b>注意：</b>正文引用了不存在的证据编号 "
+                f"{'、'.join('[' + t + ']' for t in missing)}，"
+                "该处内容没有对应的召回证据，请重点核对。</p>"
+            )
+        if tags and not hit:
+            parts.append(
+                "<p><b>注意：</b>正文没有标注任何 [E#]，无法判断哪句话来自哪块证据。</p>"
+            )
+
+        parts.append('<div style="display:flex;flex-direction:column;gap:6px;">')
+        for tag in tags:
+            item = evidence_map.get(tag) or {}
+            file_name = html.escape(str(item.get("file_name") or "-"))
+            title = html.escape(_title(item))
+            body = (item.get("text") or "").strip()
+            if len(body) > 260:
+                body = body[:260] + "…"
+            mark = (
+                '<span style="background:#e8f5e9;color:#1b5e20;border-radius:4px;'
+                'padding:0 4px;">已引用</span>'
+                if tag in cited
+                else '<span style="color:#8a8a8a;">未引用</span>'
+            )
+            head = f"<b>[{tag}]</b> {mark}　{file_name}"
+            if title:
+                head += f"　›　{title}"
+            parts.append(
+                '<div style="border-left:3px solid #d0d0d0;padding:2px 0 2px 8px;">'
+                f'<div style="font-size:0.92em;">{head}</div>'
+                f'<div style="color:#555;font-size:0.86em;line-height:1.45;">'
+                f"{html.escape(body)}</div></div>"
+            )
+        parts.append("</div>")
+        return "".join(parts)
+
     def show_citations_and_addons(self, answer, docs, question):
         # show the evidence
         with_citation, without_citation = self.answering_pipeline.prepare_citations(
@@ -527,9 +604,16 @@ class FullQAPipeline(BaseReasoning):
         )
         mindmap_output = self.prepare_mindmap(answer)
         citation_plot_output = self.prepare_citation_viz(answer, question, docs)
+        # 证据清单先算好：句子匹配失败时（with_citation 全空）也要照常显示，
+        # 否则正好落在"正文挂了 [E2]、面板什么都没有"这个最需要它的场景外。
+        evidence_index = self._evidence_index_html(
+            answer.text or "", answer.metadata.get("evidence_map", {}) or {}
+        )
 
         if not with_citation and not without_citation:
             yield Document(channel="info", content="<h5><b>No evidence found.</b></h5>")
+            if evidence_index:
+                yield Document(channel="info", content=evidence_index)
         else:
             # clear the Info panel
             max_llm_rerank_score = max(
@@ -572,6 +656,10 @@ class FullQAPipeline(BaseReasoning):
             yield from with_citation
             if without_citation:
                 yield from without_citation
+
+            # 证据清单：不依赖句子匹配，保证正文 [E#] 一定有对应卡片（治 M5）
+            if evidence_index:
+                yield Document(channel="info", content=evidence_index)
 
             # 有据回答：程序校验每条结论是否真的锚到证据原文
             if self.verify_answers and self.answer_verifier is not None:

@@ -24,7 +24,9 @@ import hashlib
 import json
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -34,13 +36,37 @@ from ktem.llms.manager import llms
 from kotaemon.base import BaseComponent, Document, HumanMessage, Node, SystemMessage
 from kotaemon.llms import ChatLLM
 
-# 章节标题：markdown 标题、第N章/节/部分、1.1 / 2.3 这种编号标题。
-# 编号标题限制在一行 80 字以内，避免把正文里以数字开头的句子误判成标题。
-_HEADING_PATTERNS = (
-    re.compile(r"^\s{0,3}#{1,6}\s+\S.*$", re.MULTILINE),
-    re.compile(r"^\s*第[0-9一二三四五六七八九十百]+[章节部分].{0,80}$", re.MULTILINE),
-    re.compile(r"^\s*\d+(?:\.\d+)*[\s、.]+.{0,80}$", re.MULTILINE),
+# ---------------------------------------------------------------------------
+# 章节标题识别
+#
+# 两套信号：
+#   A. markdown 标题（# / ## / ###）—— 经过结构化整理的文档
+#   B. 纯文本编号行（"6.2.2 三大主流国际教育体系"、"第3章 …"）—— 转写稿
+#
+# 2026-11-02 实测的问题：蓝皮书正文里的列表项 `1. 语文核心素养并不直接决定成绩`
+# 会被 B 的数字正则当成标题。828 个真标题之外多抓 580 个假标题，把 8.2 整节
+# 4165 字切成 19 字。
+#
+# 所以 A/B 不能无条件同时生效，要按文档形态二选一：
+#   有 markdown 骨架（>= _MD_SKELETON_MIN 个标题且最高层级 >= 2）→ 只认 A
+#   否则 → A+B 全上（转写稿的章节标题本来就是纯文本行，没有 # 可用）
+# 这也是 `KH_HEADING_MODE` 开关的意义：auto 按上述判据，markdown/numeric 强制单一路径。
+# ---------------------------------------------------------------------------
+_RE_MD = re.compile(r"^(#{1,6})[ \t]+(\S.*)$", re.MULTILINE)
+_RE_CHAPTER = re.compile(
+    r"^[ \t]*(第[0-9一二三四五六七八九十百]+[章节部分][^\n]{0,80})$", re.MULTILINE
 )
+_RE_NUMBERED = re.compile(
+    r"^[ \t]*(\d+(?:\.\d+)*)[ \t、.]+([^\n]{1,80})$", re.MULTILINE
+)
+
+# 兼容旧引用点；实际识别走 _headings() 的分层判据。
+_HEADING_PATTERNS = (_RE_MD, _RE_CHAPTER, _RE_NUMBERED)
+
+_MD_SKELETON_MIN = 20       # markdown 标题数达到这个量级才认作"主骨架"
+_SECTION_TARGET_MAX = 2500  # 选节粒度：中位节长不超过该值的最浅层级
+_EMPTY_SECTION_CHARS = 100  # 低于这个长度视为"只有标题行"的空壳节
+_EMPTY_SECTION_RATIO = 0.3  # 空壳节占比超过该值，说明这层不适合当节粒度
 
 _SYSTEM_PROMPT = (
     "你是知识库索引助手。输出会作为检索用的上下文卡片，"
@@ -114,34 +140,190 @@ def _save_cache() -> None:
         print(f"[contextual] 写入缓存失败：{exc}")
 
 
+@lru_cache(maxsize=1)
+def _card_model_tag() -> str:
+    """卡片缓存要用到的模型标识。
+
+    缓存 key 必须带上它：换了模型（例如 glm-4-flash → agnes-3.0-flash）
+    之后，旧模型写的摘要不应该被新模型复用——摘要内容会随模型变，
+    混用会让"同一份库是哪个模型生成的"这件事变得不可复现。
+
+    `KH_CARD_MODEL_TAG=false` 可临时关掉（返回空标识），
+    用于只想验证切分结构、不想重新烧一遍 LLM 的场景。
+    """
+    if not getattr(flowsettings, "KH_CARD_MODEL_TAG", True):
+        return ""
+    try:
+        from ktem.llms.manager import llms
+
+        return str(getattr(llms.get_default(), "model", "") or "")
+    except Exception:  # noqa: BLE001 - 取不到就退回空标识，不影响建库
+        return ""
+
+
 def _make_key(kind: str, file_name: str, title: str, text: str) -> str:
-    raw = f"{kind}|{file_name}|{title}|{text}"
+    raw = f"{kind}|{_card_model_tag()}|{file_name}|{title}|{text}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def _headings(text: str) -> list[tuple[int, str]]:
-    """返回 [(字符起点, 标题)]，按位置排序并去重。"""
-    found: dict[int, str] = {}
-    for pattern in _HEADING_PATTERNS:
-        for match in pattern.finditer(text):
-            line = match.group(0).strip()
-            title = line.lstrip("#").strip() if line.startswith("#") else line
+def _num_level(num: str) -> int:
+    """编号段数 → 层级：1 / 1.1 → 2，6.2.2 → 3，6.2.2.1 → 4。
+
+    单段编号（`4. <3-6年级>规划总览`）与两段编号（`1.1 …`、`6.2 …`）
+    在转写稿里是同一层，所以最低层级压到 2，避免和文档标题平级。
+    """
+    return max(2, num.count(".") + 1)
+
+
+def _doc_skeleton(text: str) -> str:
+    """判断文档骨架类型：'markdown' 或 'numeric'。"""
+    md_count = 0
+    max_level = 0
+    for match in _RE_MD.finditer(text):
+        md_count += 1
+        level = len(match.group(1))
+        if level > max_level:
+            max_level = level
+    if md_count >= _MD_SKELETON_MIN and max_level >= 2:
+        return "markdown"
+    return "numeric"
+
+
+def _heading_mode() -> str:
+    mode = str(getattr(flowsettings, "KH_HEADING_MODE", "") or "auto").strip().lower()
+    return mode if mode in ("auto", "markdown", "numeric") else "auto"
+
+
+def _headings(text: str) -> list[tuple[int, str, int]]:
+    """返回 [(字符起点, 标题, 层级)]，按位置排序。
+
+    层级：markdown 取 # 的个数；"第X章"记 2；编号标题按段数（1.1→2，6.2.2→3）。
+    """
+    md: dict[int, tuple[str, int]] = {}
+    for match in _RE_MD.finditer(text):
+        title = match.group(2).strip()
+        if title:
+            md[match.start()] = (title, len(match.group(1)))
+
+    mode = _heading_mode()
+    if mode == "numeric":
+        use_md_only = False
+    elif mode == "markdown":
+        use_md_only = True
+    else:
+        use_md_only = _doc_skeleton(text) == "markdown"
+
+    found: dict[int, tuple[str, int]] = dict(md)
+    if not use_md_only:
+        for match in _RE_CHAPTER.finditer(text):
+            title = match.group(1).strip()
             if title:
-                found.setdefault(match.start(), title)
-    return sorted(found.items())
+                found.setdefault(match.start(), (title, 2))
+        for match in _RE_NUMBERED.finditer(text):
+            # 标题保留原始行文本（含 "1." 里的点），否则 section_title 与正文
+            # 首行会差一个字符，建库自检的"标题与正文对不上"检查会误报。
+            title = match.group(0).strip()
+            if not title:
+                continue
+            found.setdefault(match.start(), (title, _num_level(match.group(1))))
+
+    return sorted((pos, title, level) for pos, (title, level) in found.items())
 
 
-def _sections(text: str) -> list[tuple[int, int, str]]:
-    """把文档切成 [(start, end, title)]；没有章节时返回空列表。"""
+def _choose_section_level(
+    headings: list[tuple[int, str, int]], text: str, coarse: bool
+) -> int:
+    """选节粒度，返回层级号。
+
+    合格条件两条，缺一不可：
+      1. 空壳节（< _EMPTY_SECTION_CHARS 字，实质只有标题行）占比 <= _EMPTY_SECTION_RATIO
+      2. 中位节长 <= _SECTION_TARGET_MAX
+
+    在合格层里怎么挑，取决于骨架类型（`coarse`）：
+      markdown 骨架 → 取最浅的合格层。作者用 `##` 表达"一个主题"、
+                     用 `###` 表达"该主题的一个方面"，合并回主题才是正确粒度。
+                     蓝皮书 L2 中位 2462、空壳约 10% → 选 2，8.2 整节 4166 字。
+      编号骨架     → 取最深的合格层。转写稿的 X.Y.Z 编号本身就是作者标注的
+                     知识点层级，越细越精确；6.2 若整块召回（5024 字）会把
+                     6.2.7 本科路线一起带进来，正是用户说的"答偏了"。
+                     6.0 总结 L3 中位 648 → 选 3，6.2.2 独立成节 702 字。
+    """
+    levels = sorted({level for _, _, level in headings})
+    if not levels:
+        return 2
+    candidates: list[int] = []
+    for level in [lv for lv in levels if lv >= 2]:
+        sizes = []
+        for idx, (start, _, lv) in enumerate(headings):
+            if lv != level:
+                continue
+            end = len(text)
+            for j in range(idx + 1, len(headings)):
+                if headings[j][2] <= level:
+                    end = headings[j][0]
+                    break
+            sizes.append(end - start)
+        if not sizes:
+            continue
+        empty_ratio = sum(1 for s in sizes if s < _EMPTY_SECTION_CHARS) / len(sizes)
+        if empty_ratio > _EMPTY_SECTION_RATIO:
+            continue
+        if sorted(sizes)[len(sizes) // 2] <= _SECTION_TARGET_MAX:
+            candidates.append(level)
+
+    if candidates:
+        return min(candidates) if coarse else max(candidates)
+    return max(levels)
+
+
+def _sections(text: str) -> list[tuple[int, int, str, int, str]]:
+    """把文档切成 [(start, end, title, level, path)]；没有章节时返回空列表。
+
+    两条关键规则：
+    1. end 取"下一个同级或更高级标题"的位置。旧实现取的是下一个任意标题，
+       父节因此只剩标题行本身——蓝皮书 8.2 就是这样从 4165 字变成 19 字的。
+    2. 比节粒度更浅、且其下没有子节的标题（如 6.0 里没有三级编号的 1.1）
+       自己成为节，否则它的正文没有任何归属。
+    """
     headings = _headings(text)
     if len(headings) < 2:
         # 只有文档标题（转写稿的典型情况）时，不生成章节卡片，
         # 只用文档级摘要，避免把整篇文档当成一个“章节”再调一次 LLM。
         return []
-    sections = []
-    for idx, (start, title) in enumerate(headings):
-        end = headings[idx + 1][0] if idx + 1 < len(headings) else len(text)
-        sections.append((start, end, title))
+
+    chosen = _choose_section_level(
+        headings, text, coarse=_doc_skeleton(text) == "markdown"
+    )
+    sections: list[tuple[int, int, str, int, str]] = []
+    stack: dict[int, str] = {}
+
+    for idx, (start, title, level) in enumerate(headings):
+        stack[level] = title
+        for deeper in [lv for lv in stack if lv > level]:
+            del stack[deeper]
+
+        if level > chosen:
+            continue
+        if level < chosen:
+            has_child_at_chosen = False
+            for j in range(idx + 1, len(headings)):
+                next_level = headings[j][2]
+                if next_level <= level:
+                    break
+                if next_level == chosen:
+                    has_child_at_chosen = True
+                    break
+            if has_child_at_chosen:
+                continue
+
+        end = len(text)
+        for j in range(idx + 1, len(headings)):
+            if headings[j][2] <= level:
+                end = headings[j][0]
+                break
+
+        path = " > ".join(stack[lv] for lv in sorted(stack))
+        sections.append((start, end, title, level, path))
     return sections
 
 
@@ -160,18 +342,40 @@ class ContextualChunker(BaseComponent):
     max_section_chars: int = 2500
 
     def _call_llm(self, prompt: str) -> str:
-        try:
-            with _llm_lock:
-                response = self.llm(
-                    [
-                        SystemMessage(content=_SYSTEM_PROMPT),
-                        HumanMessage(content=prompt),
-                    ]
-                )
-            return _clean(response.text)
-        except Exception as exc:  # noqa: BLE001 - 单张卡片失败不影响整库
-            print(f"[contextual] LLM 调用失败：{exc}")
+        # 只想验证切分结构、不想烧 LLM 时用 KH_CONTEXTUAL_CARDS=false：
+        # 卡片退化为结构兜底（文档名 + 首标题），章节元数据照常写入，
+        # 章节级指标完全可比，只有需要语义摘要的指标会偏低。
+        if not getattr(flowsettings, "KH_CONTEXTUAL_CARDS", True):
             return ""
+
+        # 重试次数按供应商的稳定性给。超时 / 连接重置是**可恢复**错误，
+        # 直接放弃会把这张卡片的语义信息永久丢掉（缓存里还会留空位），
+        # 表现为建库里零星 "LLM 调用失败" 而其它卡片正常，很难发现。
+        retries = int(getattr(flowsettings, "KH_CARD_RETRIES", 2))
+        last_error = ""
+        for attempt in range(retries + 1):
+            try:
+                with _llm_lock:
+                    response = self.llm(
+                        [
+                            SystemMessage(content=_SYSTEM_PROMPT),
+                            HumanMessage(content=prompt),
+                        ]
+                    )
+                return _clean(response.text)
+            except Exception as exc:  # noqa: BLE001 - 单张卡片失败不影响整库
+                last_error = str(exc)
+                if attempt >= retries:
+                    break
+                delay = 2.0 * (attempt + 1)
+                print(
+                    f"[contextual] LLM 调用失败（第 {attempt + 1}/{retries + 1} 次）："
+                    f"{exc}，{delay:.0f}s 后重试"
+                )
+                time.sleep(delay)
+
+        print(f"[contextual] LLM 调用失败，已重试 {retries} 次：{last_error}")
+        return ""
 
     def _get_or_make(self, key: str, factory) -> str:
         with _cache_lock:
@@ -250,7 +454,7 @@ class ContextualChunker(BaseComponent):
         section_cards: dict[str, str] = {}
         if sections:
             unique: dict[str, tuple[str, str]] = {}
-            for start, end, title in sections:
+            for start, end, title, _level, _path in sections:
                 body = full_text[start:end]
                 key = _make_key(
                     "sec", file_name, title, body[: self.max_section_chars]
@@ -265,7 +469,7 @@ class ContextualChunker(BaseComponent):
                 for key, card in pool.map(make, list(unique.items())):
                     section_cards[key] = card
 
-        starts = [start for start, _, _ in sections]
+        starts = [start for start, _, _, _, _ in sections]
         cursor = 0
         for chunk in chunks:
             pos = self._locate(chunk, full_text, cursor)
@@ -275,7 +479,7 @@ class ContextualChunker(BaseComponent):
             section_card = ""
             if sections:
                 idx = max(bisect.bisect_right(starts, pos) - 1, 0)
-                start, end, title = sections[idx]
+                start, end, title, level, path = sections[idx]
                 body = full_text[start:end]
                 key = _make_key(
                     "sec", file_name, title, body[: self.max_section_chars]
@@ -286,6 +490,9 @@ class ContextualChunker(BaseComponent):
                 chunk.metadata["section_title"] = title
                 chunk.metadata["section_start"] = start
                 chunk.metadata["section_end"] = end
+                # 层级与路径：让检索侧能做"父子节"判断，也让引用面板显示所处位置。
+                chunk.metadata["section_level"] = level
+                chunk.metadata["section_path"] = path
 
             body = chunk.text or ""
             if sections:

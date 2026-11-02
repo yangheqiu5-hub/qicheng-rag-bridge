@@ -100,6 +100,31 @@ FILE_INDEX_PIPELINE_CONTEXTUAL = config(
 )
 FILE_INDEX_CONTEXTUAL_WORKERS = 4
 
+# 章节标题识别模式（见 contextual.py 顶部的说明）。
+#   auto     按文档形态自动判断：有 markdown 骨架就只认 # 标题，
+#            否则退回 "6.2.2 xxx" 这类纯文本编号行（默认，推荐）
+#   markdown 强制只认 # 标题
+#   numeric  强制只认纯文本编号行（旧的、会产生假标题的行为，留作回滚）
+# 蓝皮书实测：auto 下 8.2 整节 4165 字；numeric 下只剩 19 字。
+KH_HEADING_MODE = config("KH_HEADING_MODE", default="auto")
+
+# 上下文卡片缓存是否按模型区分（默认 True）。
+# 换模型后应保留 True，让旧卡片自动失效；只想验证切分结构、
+# 不想重新烧一遍 LLM 时可临时设 KH_CARD_MODEL_TAG=false 复用旧卡片。
+KH_CARD_MODEL_TAG = config("KH_CARD_MODEL_TAG", default=True, cast=bool)
+
+# 是否调用 LLM 生成文档卡/章节卡（默认 True）。
+# 设 false 时卡片退化为结构兜底（文档名 + 章节标题），不再调 LLM：
+# 章节元数据（section_title/section_level/section_path）照常写入，
+# 章节级指标完全可比，只有需要语义摘要的指标会偏低。
+# 用途：只验证切分改动、或 LLM 不可用时快速建库。
+KH_CONTEXTUAL_CARDS = config("KH_CONTEXTUAL_CARDS", default=True, cast=bool)
+
+# 卡片生成失败后的重试次数（默认 2，即最多调用 3 次）。
+# 超时/连接重置属可恢复错误，重试能让长尾请求补回来；
+# 重试间隔为 2s、4s（线性退避）。设为 0 可退回"失败即放弃"。
+KH_CARD_RETRIES = int(config("KH_CARD_RETRIES", default=2))
+
 # 多查询检索：规划器把多实体/对比问题拆成 1~3 条子查询，分别检索后合并。
 # 这些开关走 .env，不写 Settings 表，避免 44 键整体替换导致的 KeyError。
 KH_MULTI_QUERY = config("KH_MULTI_QUERY", default=True, cast=bool)
@@ -109,6 +134,22 @@ KH_MAX_TOTAL_DOCS = int(config("KH_MAX_TOTAL_DOCS", default=12))
 
 # 有据回答：证据块编号 + 引用程序校验；默认开，可用 .env 关闭。
 KH_ANSWER_VERIFY = config("KH_ANSWER_VERIFY", default=True, cast=bool)
+
+# 引用面板是否额外列出"本次发给模型的全部证据块"（默认开）。
+# prepare_citations 靠句子匹配决定显示哪些证据，模型改写过句子就匹配不上，
+# 该块会从面板消失、正文却仍挂 [E#]。这份清单不做文本匹配，按 evidence_map
+# 原样列出并标注"已引用/未引用"。设 false 可退回只有匹配结果的面板。
+KH_EVIDENCE_INDEX = config("KH_EVIDENCE_INDEX", default=True, cast=bool)
+
+# 标题确定性加权（默认开）。
+# 问题与 section_title/section_path 的 2-gram 覆盖率 ≥ 阈值的章节整体前置，
+# 用来隔开"8.6 K12路线 / 8.7 本科路线"这类字面相近的相邻章节。
+# 字面不重合时完全不干预，所以关掉就是原行为。
+# 2026-11-02 实测（golden_local 28 条，top_k=10）：section_hit@5 0.667→1.000，
+# mrr 0.605→0.633，keyword_recall 0.893→0.929，no_hit 0.250→0.071。
+KH_TITLE_BOOST = config("KH_TITLE_BOOST", default=True, cast=bool)
+KH_TITLE_BOOST_MIN = float(config("KH_TITLE_BOOST_MIN", default=0.5))
+
 # 校验器默认走确定性 n-gram 覆盖率校验（不调 LLM，避免超时拖慢回答）。
 # 结论句的字符 n-gram 有多大比例落在证据里才算"有原文依据"。
 KH_VERIFY_USE_LLM = config("KH_VERIFY_USE_LLM", default=False, cast=bool)
@@ -200,13 +241,25 @@ def _vectorstore_path() -> str:
     可用 KH_VECTORSTORE_PATH（.env）显式覆盖；Linux 服务器路径一般是 ASCII，
     走默认（ktem_app_data/user_data/vectorstore）不受影响。
     """
+    project = config("KH_VECTORSTORE_PROJECT", default="qarobot").strip()
+    if not project:
+        project = "qarobot"
     override = config("KH_VECTORSTORE_PATH", default="").strip()
     if override:
         return override
     default = str(KH_USER_DATA_DIR / "vectorstore")
     if os.name == "nt" and not default.isascii():
-        return str(Path(Path(default).anchor) / "ktem_vectorstore")
+        return str(Path(Path(default).anchor) / "ktem_vectorstore" / project)
     return default
+
+
+def vectorstore_project() -> str:
+    """本项目向量库归属标识（默认 qarobot，可用 KH_VECTORSTORE_PROJECT 覆盖）。
+
+    作为 owner.json 归属校验与向量库子目录命名的唯一出处；build_index.py 的
+    write_owner_marker / reset_vectorstore 复用它，避免两处默认值背离。
+    """
+    return config("KH_VECTORSTORE_PROJECT", default="qarobot").strip() or "qarobot"
 
 
 KH_VECTORSTORE = {
@@ -268,7 +321,11 @@ if OPENAI_API_KEY:
             or "https://api.openai.com/v1",
             "api_key": OPENAI_API_KEY,
             "model": config("OPENAI_CHAT_MODEL", default="gpt-4o-mini"),
-            "timeout": 20,
+            # 超时按供应商的实际长尾定，不要写死 20s。
+            # 智谱 glm-4-flash 通常 2~3s，20s 够；Agnes 3.0 Flash 实测有
+            # 35~50s 的长尾，20s 会让建库出现大批 "Connection error"/
+            # "Request timed out"，看起来像 key 或代理有问题，其实是超时。
+            "timeout": int(config("OPENAI_TIMEOUT", default=120)),
         },
         "default": IS_OPENAI_DEFAULT,
     }
