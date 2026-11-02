@@ -478,3 +478,6 @@ doc_env/
 ktem_app_data/
 ktem_app_data.bak.*/
 gradio_tmp/
+
+# 本地排查一次性脚本（R12 重排接入时现写的 _*.py 诊断脚本，非项目代码）
+/_*.py
