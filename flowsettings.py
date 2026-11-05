@@ -98,7 +98,9 @@ FILE_INDEX_PIPELINE_SPLITTER_CHUNK_OVERLAP = int(
 FILE_INDEX_PIPELINE_CONTEXTUAL = config(
     "KH_CONTEXTUAL_RETRIEVAL", default=True, cast=bool
 )
-FILE_INDEX_CONTEXTUAL_WORKERS = 4
+# 卡片生成并发数。免费档 LLM 有 RPM 限流，4 并行会成片撞 429 并把重试烧光，
+# 留下永久失败的空卡片（坑 #20）。限流环境下在 .env 设 KH_CONTEXTUAL_WORKERS=1 串行补卡。
+FILE_INDEX_CONTEXTUAL_WORKERS = int(config("KH_CONTEXTUAL_WORKERS", default=4))
 
 # 章节标题识别模式（见 contextual.py 顶部的说明）。
 #   auto     按文档形态自动判断：有 markdown 骨架就只认 # 标题，
@@ -171,6 +173,22 @@ KH_EVIDENCE_SECTION_HEADER = config(
 KH_SECTION_EXPANSION = config("KH_SECTION_EXPANSION", default=True, cast=bool)
 KH_MAX_SECTION_DOCS = int(config("KH_MAX_SECTION_DOCS", default=3))
 KH_MAX_SECTION_CHARS = int(config("KH_MAX_SECTION_CHARS", default=6000))
+
+# 节级定位（默认关，待 A/B 实测通过后再开）：在已检索到的文件内部，按「章节全文向量余弦
+# + IDF 加权 2-gram」给每一节打分，只把最确定且与第二名有明显差距的一节整节前置补进证据。
+# 不做文档级路由（跨文档选文件实测只有 0.688），且只加不删：分数不够就完全不干预。
+# 关掉即回到 R14 行为（无需重建索引，建库只是多写了整节文档）。
+# 阈值已按生产口径标定（eval/route_calibrate_margin.py，报告在 eval/reports/）：
+# 分节用 contextual._sections()，打分与 SectionRouter 完全一致，余弦用 plain embed
+# （fastembed 的 query_embed 未被模型覆写，内部就是 embed，无 query 前缀，
+#  所以探针口径与生产一致，不存在量纲错位）。
+# 生产口径 28 条 margin mean 0.174；MARGIN=0.06 是能同时兜住两条"选错节"题
+# （q19 0.0015、q21 0.0525）的最小值，三条目标题（q26/q27/q28）仍有 2.8 倍余量。
+KH_SECTION_ROUTE = config("KH_SECTION_ROUTE", default=False, cast=bool)
+KH_SECTION_ROUTE_MIN = float(config("KH_SECTION_ROUTE_MIN", default=0.45))
+KH_SECTION_ROUTE_MARGIN = float(config("KH_SECTION_ROUTE_MARGIN", default=0.06))
+KH_SECTION_ROUTE_TOP = int(config("KH_SECTION_ROUTE_TOP", default=1))
+KH_SECTION_ROUTE_DEBUG = config("KH_SECTION_ROUTE_DEBUG", default=False, cast=bool)
 
 # 学科过滤：问题点名了某学科（语文/英语/数学…）时，检索结果里"章节标题明确属于
 # 其它学科"的证据整条丢弃，从源头杜绝跨学科串料。问题没点名学科则不启用（不误伤

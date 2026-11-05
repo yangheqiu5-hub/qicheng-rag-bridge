@@ -196,6 +196,10 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
         print("retrieval step took", time.time() - s_time)
         docs = self._expand_sections(docs)
         docs = self._boost_by_title(text, docs)
+        routed = self._route_section(text, docs)
+        if routed:
+            routed_ids = {doc.doc_id for doc in routed}
+            docs = routed + [doc for doc in docs if doc.doc_id not in routed_ids]
 
         if not self.get_extra_table:
             return docs
@@ -353,6 +357,46 @@ class DocumentRetrievalPipeline(BaseFileIndexRetriever):
             f"best={hits[0][0]:.2f}"
         )
         return [doc for _, _, doc in hits + rest]
+
+    def _route_section(
+        self, text: str, docs: list[RetrievedDocument]
+    ) -> list[RetrievedDocument]:
+        """节级定位：在已检索到的文件里挑出最确定的一节整节补进证据。
+
+        只加不删：选不中 / 分数低 / 差距小 / 章节超长都返回空列表，
+        检索结果原样保留。任何异常也一律吞掉，绝不影响检索。
+        """
+        if not getattr(settings, "KH_SECTION_ROUTE", False) or not docs:
+            return []
+
+        file_ids = []
+        for doc in docs:
+            fid = (doc.metadata or {}).get("file_id")
+            if fid and fid not in file_ids:
+                file_ids.append(fid)
+        if not file_ids:
+            return []
+
+        try:
+            router = getattr(self, "_section_router", None)
+            if router is None:
+                from .section_router import SectionRouter
+
+                router = SectionRouter(
+                    embedding=self.embedding, doc_store=self.DS, index_model=self.Index
+                )
+                self._section_router = router
+            routed = router.route(text, file_ids)
+        except Exception as exc:  # noqa: BLE001 - 路由失败绝不阻断检索
+            print(f"[route] skipped: {exc}")
+            return []
+
+        if routed:
+            titles = "、".join(
+                str((doc.metadata or {}).get("section_title", "")) for doc in routed
+            )
+            print(f"[route] injected {len(routed)} section(s): {titles}")
+        return routed
 
     @classmethod
     def get_user_settings(cls) -> dict:
@@ -572,12 +616,13 @@ class IndexPipeline(BaseComponent):
         return n_chunks
 
     def _write_section_docs(self, chunks, full_text, file_id, file_name) -> int:
-        """为"同一节被切成多块"的章节生成整节原文文档，只写 docstore。
+        """为每个章节生成整节原文文档，只写 docstore。
 
-        只对覆盖 2 块及以上的章节建整节文档（单块章节本身已含全节，
-        且带上下文卡片，不需要扩展）。命中块在检索阶段用整节原文替换
-        （见 DocumentRetrievalPipeline.run）。这些文档不进向量库、不参与
-        embedding，Index 表用 relation_type="section"，因此不影响 chunk 计数。
+        **每一节都写**（含单块章节），因为节级路由（SectionRouter）需要完整的
+        章节清单做候选；但只有覆盖 2 块及以上的章节才把 `section_doc_id` 回写到
+        chunk，保证 `_expand_sections` 的行为（单块章节本身已含全节、且带上下文
+        卡片，不需要整节替换）完全不变。这些文档不进向量库、不参与 embedding，
+        Index 表用 relation_type="section"，因此不影响 chunk 计数。
         """
         if not full_text:
             return 0
@@ -594,12 +639,12 @@ class IndexPipeline(BaseComponent):
         section_docs = []
         index_rows = []
         made = 0
+        expandable = 0
         for (start, end), group in groups.items():
-            if len(group) < 2:
-                continue
             body = full_text[start:end].strip()
             if not body or len(body) > max_chars:
                 continue
+            is_expandable = len(group) >= 2
             sec_id = sha256(
                 f"{file_id}|{start}|{end}".encode("utf-8")
             ).hexdigest()
@@ -613,12 +658,20 @@ class IndexPipeline(BaseComponent):
                         "name": file_name,
                         "section_id": sec_id,
                         "section_title": group[0].metadata.get("section_title", ""),
+                        "section_path": group[0].metadata.get("section_path", ""),
+                        "section_level": group[0].metadata.get("section_level", 0),
+                        "section_start": start,
+                        "section_end": end,
+                        "expandable": is_expandable,
+                        "chunk_count": len(group),
                     },
                 )
             )
             index_rows.append(sec_id)
-            for chunk in group:
-                chunk.metadata["section_doc_id"] = sec_id
+            if is_expandable:
+                expandable += 1
+                for chunk in group:
+                    chunk.metadata["section_doc_id"] = sec_id
             made += 1
 
         if not section_docs:
@@ -637,7 +690,10 @@ class IndexPipeline(BaseComponent):
             ]
             session.add_all(rows)
             session.commit()
-        print(f"[section] {file_name}: wrote {made} whole-section docs")
+        print(
+            f"[section] {file_name}: wrote {made} whole-section docs"
+            f"（其中 expandable {expandable}）"
+        )
         return made
 
     def handle_chunks_docstore(self, chunks, file_id):
