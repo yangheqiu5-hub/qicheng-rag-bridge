@@ -1,0 +1,395 @@
+# -*- coding: utf-8 -*-
+"""
+kotaemon -> 启程 检索桥接服务
+
+用 kotaemon 自己的 venv 运行，复用它的索引、embedding 与检索管线：
+    .venv\\Scripts\\python.exe rag_bridge.py
+
+对外（默认 7871）：
+    GET  /health              -> 就绪状态
+    POST /search {query, top_k} -> {ok, items:[{title, content, source, year, ...}]}
+
+设计取舍：
+  - 复用 DocumentRetrievalPipeline，而不是直连 Chroma —— 保证 embedding / 分节扩展
+    与 kotaemon 界面里看到的检索结果一致，换 embedding 不用改这里。
+  - 单进程单锁串行检索：kotaemon 的 pipeline 不保证线程安全，串行最稳，
+    单次检索 1 秒上下，对本地体验足够。
+  - 启动先开 HTTP 再做索引初始化（约 20-80 秒），期间 /search 返回 503，
+    调用方据此降级，不会卡死。
+"""
+import json
+import logging
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _ensure_utf8_mode():
+    """Windows 控制台在 936 代码页下会让 open() 默认用 GBK，
+    kotaemon 读 .env / 索引文件（都是 UTF-8）时会 UnicodeDecodeError。
+    这里强制以 UTF-8 模式重启自身，避免依赖启动脚本的环境设置。
+    """
+    if os.name != "nt" or sys.flags.utf8_mode or os.environ.get("QC_REEXEC") == "1":
+        return
+    env = dict(os.environ)
+    env["PYTHONUTF8"] = "1"
+    env["QC_REEXEC"] = "1"
+    try:
+        os.execve(sys.executable, [sys.executable, os.path.abspath(__file__)] + sys.argv[1:], env)
+    except OSError:
+        pass
+
+
+_ensure_utf8_mode()
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+PORT = int(os.environ.get("RAG_BRIDGE_PORT", "7871"))
+TOP_K_DEFAULT = int(os.environ.get("RAG_TOP_K", "6"))
+
+# 日志目录：优先 QC_LOG_DIR（start_rag.bat 会设置）；
+# 否则向上找兄弟目录里带 qclog.py + server.py 的工程（即启程项目），用它的 logs/；
+# 都找不到才落本地 logs/。这样不管从哪种方式启动，日志都在一处。
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LOCAL_LOG_DIR = os.path.join(_HERE, "logs")
+
+
+def _find_shared_log_dir():
+    env = os.environ.get("QC_LOG_DIR")
+    if env and os.path.isdir(os.path.dirname(env.rstrip("\\/")) or _HERE):
+        return env
+    cur = _HERE
+    for _ in range(3):
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+        try:
+            for name in sorted(os.listdir(cur)):
+                cand = os.path.join(cur, name)
+                if os.path.isfile(os.path.join(cand, "qclog.py")) and os.path.isfile(
+                    os.path.join(cand, "server.py")
+                ):
+                    return os.path.join(cand, "logs")
+        except OSError:
+            continue
+    return None
+
+
+_LOG_DIR = _find_shared_log_dir() or _LOCAL_LOG_DIR
+try:
+    os.makedirs(_LOG_DIR, exist_ok=True)
+except OSError:
+    _LOG_DIR = _LOCAL_LOG_DIR
+    os.makedirs(_LOG_DIR, exist_ok=True)
+
+LOG = logging.getLogger("qc.rag")
+if not LOG.handlers:
+    LOG.setLevel(logging.INFO)
+    _fmt = logging.Formatter("%(asctime)s | %(levelname)-5s | %(message)s", "%H:%M:%S")
+    _fh = logging.FileHandler(os.path.join(_LOG_DIR, "rag-%s.log" % time.strftime("%Y%m%d")), encoding="utf-8")
+    _fh.setFormatter(_fmt)
+    LOG.addHandler(_fh)
+    try:
+        _stream = open(sys.stdout.fileno(), "w", encoding=sys.stdout.encoding or "utf-8",
+                       errors="replace", closefd=False)
+    except Exception:
+        _stream = sys.stdout
+    _sh = logging.StreamHandler(_stream)
+    _sh.setFormatter(_fmt)
+    LOG.addHandler(_sh)
+
+STATE = {"ready": False, "error": None, "docs": 0, "sources": [], "init_seconds": None}
+LOCK = threading.Lock()
+PIPE = {}
+
+
+def pin_windows_runtime():
+    """must run before lancedb/pyarrow import (see app.py)"""
+    if os.name != "nt":
+        return
+    dll = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "MSVCP140.dll")
+    if not os.path.isfile(dll):
+        return
+    try:
+        import ctypes
+
+        ctypes.WinDLL(dll)
+    except OSError:
+        pass
+
+
+def q_safe(text, limit=50):
+    """日志里展示 query：压掉换行、截断。"""
+    s = " ".join(str(text or "").split())
+    return s[:limit] + ("…" if len(s) > limit else "")
+
+
+def clean_title(text):
+    m = re.search(r"^\s*#{1,4}\s*(.+)$", text or "", re.M)
+    if m:
+        t = m.group(1).strip()
+        t = re.sub(r"[*_`]", "", t)
+        return t[:80]
+    return ""
+
+
+def guess_year(name, text):
+    for scope, pattern in (
+        (name, r"(20\d{2})\s*版"),
+        (name, r"(20\d{2})"),
+        ((text or "")[:400], r"(20\d{2})\s*版"),
+        ((text or "")[:800], r"(?:更新|发布|修订|印发)时间[：:\s]*(20\d{2})"),
+    ):
+        m = re.search(pattern, scope or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def section_title(text):
+    """取 contextual 切片头里的【章节】名；没有就退回 Markdown 标题。"""
+    m = re.search(r"^【章节】\s*(.*?)(?:\n|【)", text or "")
+    return m.group(1).strip() if m else clean_title(text)
+
+
+_SLOT_CACHE = {}
+
+
+def _grams(text, n=2):
+    s = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", text or "")
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
+def plan_slots(query):
+    """主体/属性槽位；优先 LLM（与 kotaemon 界面同一套），失败退回确定性切分。
+
+    确定性切分对口语转录语料切得太碎（「段位才算特长」「围棋达到」），
+    会把真相关的片段判成跑题；LLM 只抽一次，按问题文本缓存，不重复花钱。
+    """
+    if query in _SLOT_CACHE:
+        return _SLOT_CACHE[query]
+    from ktem.reasoning.prompt_optimization.slots import SlotPlanner
+
+    try:
+        slots = SlotPlanner(use_llm=True).run(query)
+    except Exception as exc:
+        LOG.warning("LLM 槽位抽取失败，退回确定性切分：%s: %s", type(exc).__name__, exc)
+        slots = SlotPlanner(use_llm=False).run(query)
+    if len(_SLOT_CACHE) > 128:
+        _SLOT_CACHE.clear()
+    _SLOT_CACHE[query] = slots
+    return slots
+
+
+def judge_coverage(query, docs):
+    """判断「问题要素是否被同一条证据覆盖」，复用 kotaemon 的 EvidenceCoverage。
+
+    检索本身永远返回 top-k 最近邻，没有「没找到」这个结果；要判断资料是否
+    真的讲这个问题，必须看主体/属性是否落在同一条证据里。这里直接复用
+    kotaemon 的判定（与界面回答里「没有相关资料」同一套），不再自己造阈值。
+    """
+    empty = {"status": "skipped", "subjects": [], "attributes": [],
+             "missing": [], "usable_scope": [], "subject_match": {}}
+    try:
+        from ktem.reasoning.coverage import EvidenceCoverage, is_junk_slot
+
+        slots = plan_slots(query)
+        subjects = [s for s in (slots.get("subject") or [])
+                    if s and not is_junk_slot(s) and len(s) >= 2]
+
+        evidence_map = {}
+        for i, d in enumerate(docs or [], start=1):
+            text = getattr(d, "text", "") or ""
+            evidence_map[str(i)] = {"text": text, "section_title": ""}
+
+        cov = EvidenceCoverage()
+        verdict = cov.run(slots, evidence_map)
+        subject_match = {}
+        if subjects:
+            # 用主体前两字（实体头）判断跑题：LLM 抽出的主体有时是「围棋」，
+            # 有时是「围棋段位」「围棋集训费用」，按完整词或 n-gram 命中都会漂；
+            # 实体头（围棋 / 火星 / 中考）稳定得多，也避免「移民」命中海外身份。
+            heads = {s[:2] for s in subjects if len(s) >= 2}
+            whole = [s for s in subjects if len(s) >= 3]
+            for i, d in enumerate(docs or [], start=1):
+                text = getattr(d, "text", "") or ""
+                subject_match[str(i)] = any(h in text for h in heads) or any(w in text for w in whole)
+        LOG.info("覆盖判定 | 状态=%s | 主体=%s | 主体命中=%s | 缺失=%s",
+                 verdict.get("status"), subjects, subject_match,
+                 [m.get("value") for m in (verdict.get("missing") or [])])
+        return {
+            "status": verdict.get("status"),
+            "subjects": subjects,
+            "attributes": list(slots.get("attribute") or []),
+            "missing": verdict.get("missing") or [],
+            "usable_scope": verdict.get("usable_scope") or [],
+            "subject_match": subject_match,
+        }
+    except Exception as exc:
+        LOG.warning("覆盖判定失败，按不判定处理：%s: %s", type(exc).__name__, exc)
+        return empty
+
+
+def init_engine():
+    t0 = time.time()
+    try:
+        LOG.info("加载 kotaemon 索引…（首次约 20-80 秒）")
+        pin_windows_runtime()
+        from ktem.main import App
+
+        app = App()
+        if not app.index_manager.indices:
+            raise RuntimeError("kotaemon 里没有任何索引")
+        idx = app.index_manager.indices[0]
+
+        from sqlalchemy import select
+        from sqlalchemy.orm import Session
+        from ktem.db.models import engine
+
+        Source = idx._resources["Source"]
+        with Session(engine) as s:
+            rows = s.execute(select(Source)).scalars().all()
+        doc_ids = [str(r.id) for r in rows]
+        names = {str(r.id): (r.name or "") for r in rows}
+        LOG.info("已入库文件 %d 个：%s", len(doc_ids), list(names.values())[:6])
+
+        from ktem.index.file.pipelines import DocumentRetrievalPipeline
+
+        raw = DocumentRetrievalPipeline.get_user_settings()
+        us = {k: (v.get("value") if isinstance(v, dict) else v) for k, v in raw.items()}
+        us["num_retrieval"] = max(TOP_K_DEFAULT, 5)
+        us["use_reranking"] = False
+        us["use_llm_reranking"] = False
+        us["retrieval_mode"] = "hybrid"
+
+        pipe = DocumentRetrievalPipeline.get_pipeline(us, idx.config, doc_ids)
+        pipe.Source = idx._resources["Source"]
+        pipe.Index = idx._resources["Index"]
+        pipe.VS = idx._vs
+        pipe.DS = idx._docstore
+        pipe.FSPath = idx._fs_path
+        pipe.user_id = "default"
+
+        PIPE.update({"pipe": pipe, "doc_ids": doc_ids, "names": names})
+        STATE.update(
+            ready=True,
+            docs=len(doc_ids),
+            sources=list(names.values()),
+            init_seconds=round(time.time() - t0, 1),
+        )
+        LOG.info("就绪，用时 %.1fs，监听 http://127.0.0.1:%d/ | 日志目录=%s", time.time() - t0, PORT, _LOG_DIR)
+    except Exception as exc:
+        STATE["error"] = "%s: %s" % (type(exc).__name__, exc)
+        LOG.error("初始化失败：%s", STATE["error"])
+
+
+def search(query, top_k):
+    pipe = PIPE.get("pipe")
+    doc_ids = PIPE.get("doc_ids") or []
+    if pipe is None:
+        raise RuntimeError("索引未就绪")
+    t0_search = time.time()
+    with LOCK:
+        pipe.top_k = max(1, min(int(top_k or TOP_K_DEFAULT), 12))
+        docs = pipe.run(text=query, doc_ids=doc_ids)
+        coverage = judge_coverage(query, docs)
+        LOG.info("检索 | query=%s | top_k=%d | 命中=%d | 覆盖=%s | 耗时=%.2fs",
+                 q_safe(query), pipe.top_k, len(docs or []),
+                 coverage.get("status"), time.time() - t0_search)
+        items = []
+        for idx, d in enumerate(docs or [], start=1):
+            text = getattr(d, "text", "") or ""
+            md = getattr(d, "metadata", {}) or {}
+            name = md.get("file_name") or md.get("source") or ""
+            title = clean_title(text) or name or "片段"
+            source = name
+            page = md.get("page_label")
+            if page:
+                source = "%s（第 %s 页）" % (source, page)
+            items.append(
+                {
+                    "title": title[:90],
+                    "content": text[:1200],
+                    "source": source,
+                    "year": guess_year(name, text),
+                    "publish_date": "",
+                    "org": "",
+                    "doc_no": "",
+                    "score": float(getattr(d, "score", 0) or 0),
+                    "subject_match": coverage.get("subject_match", {}).get(str(idx)),
+                }
+            )
+        # 向量检索故障是静默的：索引重建时若中途中断，文档库有 chunk 而向量库仍是旧的，
+        # 检索只剩字面匹配（分数全为 -1）。这里显式报警，避免又被当成"资料里没有"。
+        if items and not any(it["score"] > 0 for it in items):
+            vs_count = pipe.VS.count() if getattr(pipe, "VS", None) else "?"
+            LOG.warning("向量检索无结果（分数全为 -1）：向量库可能与文档库不同步，"
+                        "当前向量数=%s", vs_count)
+        return items, coverage
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KotaemonBridge/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.split("?")[0] == "/health":
+            return self._json({"ok": STATE["ready"], **STATE})
+        return self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        if self.path.split("?")[0] != "/search":
+            return self._json({"error": "not found"}, 404)
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except Exception:
+            body = {}
+        if not STATE["ready"]:
+            return self._json({"ok": False, "error": STATE["error"] or "warming", "items": []}, 503)
+        q = (body.get("query") or "").strip()
+        if not q:
+            return self._json({"ok": False, "error": "empty query", "items": []}, 400)
+        t0 = time.time()
+        try:
+            items, coverage = search(q, body.get("top_k"))
+        except Exception as exc:
+            return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
+        return self._json({"ok": True, "source": "kotaemon", "count": len(items),
+                           "elapsed": round(time.time() - t0, 2),
+                           "coverage": coverage, "items": items})
+
+
+def main():
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    threading.Thread(target=init_engine, daemon=True).start()
+    print("=" * 56)
+    print("  kotaemon 检索桥接")
+    print("  地址：http://127.0.0.1:%d/search" % PORT)
+    print("  索引在后台加载，就绪前 /search 返回 503")
+    print("=" * 56)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止。")
+
+
+if __name__ == "__main__":
+    main()
