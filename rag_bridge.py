@@ -175,6 +175,15 @@ def section_title(text):
 
 _SLOT_CACHE = {}
 
+# 学段前缀：抽主体用。不剥掉它，「高中语文」的实体头是「高中」，
+# 数学/英语转录里满篇「初高中」「高考水平」全命中，判定完全反向。
+GRADE_PREFIXES = ("幼儿园", "学前", "小学", "初中", "高中", "中职", "大学", "研究生")
+# 学科词：剥完学段前缀正好是学科的主体，按「词在正文或文件名里出现」判，
+# 文件名（02_大语文规划.md ↔ 语文）对这套语料比正文头匹配可靠。
+SUBJECT_WORDS = ("语文", "数学", "英语", "物理", "化学", "生物", "历史", "地理",
+                 "政治", "奥数", "文言文", "作文", "古诗", "阅读", "编程", "信息学",
+                 "艺术", "体育", "音乐", "美术")
+
 
 def _grams(text, n=2):
     s = re.sub(r"[^\u4e00-\u9fa5A-Za-z0-9]", "", text or "")
@@ -227,14 +236,36 @@ def judge_coverage(query, docs):
         verdict = cov.run(slots, evidence_map)
         subject_match = {}
         if subjects:
-            # 用主体前两字（实体头）判断跑题：LLM 抽出的主体有时是「围棋」，
-            # 有时是「围棋段位」「围棋集训费用」，按完整词或 n-gram 命中都会漂；
-            # 实体头（围棋 / 火星 / 中考）稳定得多，也避免「移民」命中海外身份。
-            heads = {s[:2] for s in subjects if len(s) >= 2}
-            whole = [s for s in subjects if len(s) >= 3]
+            # 用实体头判断跑题：LLM 抽出的主体有时是「围棋」，有时是「围棋段位」
+            # 「围棋集训费用」，按完整词或 n-gram 命中都会漂；实体头（围棋 / 火星）
+            # 稳定得多，也避免「移民」命中海外身份。
+            # 但学段前缀会毒化实体头：「高中语文」的头是「高中」，数学/英语口语转录
+            # 里到处是「初高中」「高考水平」，全被判命中，真语文段反而落选
+            # （2026-11-12 10:38 实测反例：数学段 True、大语文段 False）。
+            # 所以先剥学段前缀再取头；剥完正好是学科词的，改按学科词本身 +
+            # 文件名判（02_大语文规划.md ↔ 语文），对这套语料最可靠。
+            heads, whole, subj_words = set(), [], set()
+            for s in subjects:
+                core = s
+                for p in GRADE_PREFIXES:
+                    if core.startswith(p) and len(core) > len(p):
+                        core = core[len(p):]
+                        break
+                if core in SUBJECT_WORDS:
+                    subj_words.add(core)
+                    continue
+                if len(core) >= 2:
+                    heads.add(core[:2])
+                if len(s) >= 3:
+                    whole.append(s)
             for i, d in enumerate(docs or [], start=1):
                 text = getattr(d, "text", "") or ""
-                subject_match[str(i)] = any(h in text for h in heads) or any(w in text for w in whole)
+                name = (getattr(d, "metadata", {}) or {}).get("file_name") or ""
+                subject_match[str(i)] = (
+                    any(w in text or w in name for w in subj_words)
+                    or any(h in text for h in heads)
+                    or any(w in text for w in whole)
+                )
         LOG.info("覆盖判定 | 状态=%s | 主体=%s | 主体命中=%s | 缺失=%s",
                  verdict.get("status"), subjects, subject_match,
                  [m.get("value") for m in (verdict.get("missing") or [])])
@@ -331,12 +362,43 @@ def init_engine():
             sources=list(names.values()),
             init_seconds=round(time.time() - t0, 1),
             mode=MODE_DEFAULT,
+            vector_ok=_canary_probe(PIPE["pipe"], doc_ids),
         )
-        LOG.info("就绪，用时 %.1fs，模式=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
-                 time.time() - t0, MODE_DEFAULT, PORT, _LOG_DIR)
+        LOG.info("就绪，用时 %.1fs，模式=%s，向量=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
+                 time.time() - t0, MODE_DEFAULT,
+                 "正常" if STATE.get("vector_ok") else "异常（见上）", PORT, _LOG_DIR)
     except Exception as exc:
         STATE["error"] = "%s: %s" % (type(exc).__name__, exc)
         LOG.error("初始化失败：%s", STATE["error"])
+
+
+def _canary_probe(pipe, doc_ids):
+    """启动时自检向量支路：跑一句固定查询，hybrid/vector 模式下分数全 ≤0
+    说明向量库空了或与文档库不同步（Chroma 在非 ASCII 路径下会静默失败）。
+
+    不探的话要等第一句真实提问才暴露，而且表现为「检索结果不相关」，
+    很难联想到是向量库坏了。返回 None = 未测（text 模式）。
+    """
+    if MODE_DEFAULT == "text":
+        return None
+    try:
+        probe = pipe
+        probe.top_k = 5
+        docs = probe.run(text="北京市义务教育入学政策", doc_ids=doc_ids) or []
+        scores = [float(getattr(d, "score", 0) or 0) for d in docs]
+        ok = any(s > 0 for s in scores)
+        if not ok:
+            vs_count = probe.VS.count() if getattr(probe, "VS", None) else "?"
+            LOG.error("canary 探针：向量支路无结果（%d 段分数全≤0，向量数=%s）。"
+                      "向量库可能为空或与文档库不同步，检索将只剩字面匹配，"
+                      "请重建索引或检查 flowsettings 的 Chroma 路径。",
+                      len(docs), vs_count)
+        else:
+            LOG.info("canary 探针：向量支路正常（最高分 %.3f）", max(scores))
+        return ok
+    except Exception as exc:
+        LOG.warning("canary 探针失败（不影响启动）：%s: %s", type(exc).__name__, exc)
+        return None
 
 
 def _doc_name(d):
@@ -469,16 +531,32 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                     "is_section": _is_section(d),
                 }
             )
-        # 向量检索故障是静默的：索引重建时若中途中断，文档库有 chunk 而向量库仍是旧的，
-        # 检索只剩字面匹配（分数全为 -1）。这里显式报警，避免又被当成"资料里没有"。
-        if items and not any(it["score"] > 0 for it in items):
+        # 向量检索故障是静默的：索引重建中断时文档库有 chunk 而向量库还是旧的，
+        # hybrid/vector 模式只剩 BM25 字面匹配，分数全为 -1。这些段的相关性没有
+        # 语义保证，照常返回的话生成侧会拿数学段答语文题（11-12 10:38 实测）。
+        # 这里显式降级：置空 items + 打 degraded 标志，让应用侧按「无资料」作答，
+        # 不再把字面匹配段当真资料喂出去。
+        mode_used = str(mode or MODE_DEFAULT).lower()
+        if mode_used not in MODE_CHOICES:
+            mode_used = MODE_DEFAULT
+        degraded = bool(items) and mode_used != "text" and not any(it["score"] > 0 for it in items)
+        if degraded:
             vs_count = pipe.VS.count() if getattr(pipe, "VS", None) else "?"
-            LOG.warning("向量检索无结果（分数全为 -1）：向量库可能与文档库不同步，"
-                        "当前向量数=%s", vs_count)
+            LOG.error("向量支路无结果（%d 段分数全为 -1，模式=%s，向量数=%s）："
+                      "本次检索按 degraded 降级，不返回字面匹配段",
+                      len(items), mode_used, vs_count)
+            items = []
+            coverage = {"status": "degraded",
+                        "subjects": (coverage or {}).get("subjects") or [],
+                        "attributes": [], "missing": [], "usable_scope": [],
+                        "subject_match": {}}
+            STATE["vector_ok"] = False
+        elif mode_used != "text" and items:
+            STATE["vector_ok"] = True
         stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
                  "dropped_cap": dropped_cap, "per_file": per_file,
                  "retrieve_k": wide, "quota_on": bool(quota),
-                 "mode": str(mode or MODE_DEFAULT).lower()}
+                 "mode": mode_used, "degraded": degraded}
         return items, coverage, stats
 
 
@@ -531,6 +609,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
         return self._json({"ok": True, "source": "kotaemon", "count": len(items),
                            "elapsed": round(time.time() - t0, 2),
+                           "degraded": bool(stats.get("degraded")),
                            "coverage": coverage, "stats": stats, "items": items})
 
 
