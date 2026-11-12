@@ -48,8 +48,15 @@ _ensure_utf8_mode()
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+# 章节路由：flowsettings 在 import 时读环境变量，这里先占位，避免改 .env。
+# 实测默认关：补进来的是整节文档（score=0），「高中语文」那题被塞进「初中阶段」
+# 整节并占掉最终 6 段里的一个位置。RAG_SECTION_ROUTE=1 可重新打开做 A/B。
+os.environ.setdefault("KH_SECTION_ROUTE", os.environ.get("RAG_SECTION_ROUTE", "0"))
+
 PORT = int(os.environ.get("RAG_BRIDGE_PORT", "7871"))
 TOP_K_DEFAULT = int(os.environ.get("RAG_TOP_K", "6"))
+# 宽召回条数：先按这个量取，再按文件配额收敛到调用方要的 top_k。
+RETRIEVE_K_DEFAULT = int(os.environ.get("RAG_RETRIEVE_K", "100"))
 
 # 日志目录：优先 QC_LOG_DIR（start_rag.bat 会设置）；
 # 否则向上找兄弟目录里带 qclog.py + server.py 的工程（即启程项目），用它的 logs/；
@@ -288,19 +295,108 @@ def init_engine():
         LOG.error("初始化失败：%s", STATE["error"])
 
 
-def search(query, top_k):
+def _doc_name(d):
+    md = getattr(d, "metadata", {}) or {}
+    return md.get("file_name") or md.get("source") or ""
+
+
+def _is_section(d):
+    md = getattr(d, "metadata", {}) or {}
+    return str(md.get("relation_type") or "") == "section"
+
+
+def _cap_per_doc(docs, cap):
+    """按文件限制段数，避免 top-k 被同一篇口语转录占满。"""
+    if not cap or cap <= 0:
+        return docs
+    seen, kept = {}, []
+    for d in docs or []:
+        md = getattr(d, "metadata", {}) or {}
+        name = md.get("file_name") or md.get("source") or ""
+        if seen.get(name, 0) >= cap:
+            continue
+        seen[name] = seen.get(name, 0) + 1
+        kept.append(d)
+    return kept
+
+
+def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
+    """按文件分名额，返回 (保留, 限流丢弃数, 每文件段数)。
+
+    硬切（前 N 段之后全丢）会让长文档包场：同一篇前 3 段把名额占满，
+    排第 7 的真相关片段连门都进不来。改成两轮分配：
+      第一轮 每个文件保底 1 段（整节文档优先），避免整本资料缺席；
+      第二轮 按原顺序补到每文件 per_doc_cap，总数到 total_cap 即停。
+    保底带分数门槛：该文件最高分 < 全局最高分 × min_score_ratio 的不参与保底，
+    免得把明显不相关的文件硬塞进池子。
+    """
+    docs = list(docs or [])
+    if not docs:
+        return [], 0, {}
+    if not per_doc_cap or per_doc_cap <= 0:
+        kept = docs[:max(1, int(total_cap or len(docs)))]
+        return kept, len(docs) - len(kept), {}
+
+    scores = [float(getattr(d, "score", 0) or 0) for d in docs]
+    top = max(scores) if scores else 0
+    floor = top * float(min_score_ratio) if top > 0 else None
+    # 每个文件挑最高分的那一段做代表：按原顺序取第一个会把 0 分的
+    # 整节文档/表格段选进来，正片被顶掉。
+    best_i = {}
+    for i, d in enumerate(docs):
+        name = _doc_name(d)
+        if name not in best_i or scores[i] > scores[best_i[name]]:
+            best_i[name] = i
+
+    chosen, per_file = set(), {}
+    # 第一轮：每文件一个代表；该文件最高分低于门槛的不保底
+    for name, i in best_i.items():
+        if floor is not None and scores[i] < floor:
+            continue
+        if len(chosen) >= total_cap:
+            break
+        chosen.add(i)
+        per_file[name] = 1
+    # 第二轮：按原顺序补位，同样过门槛
+    for i, d in enumerate(docs):
+        if i in chosen:
+            continue
+        if floor is not None and scores[i] < floor:
+            continue
+        name = _doc_name(d)
+        if per_file.get(name, 0) >= per_doc_cap:
+            continue
+        if len(chosen) >= total_cap:
+            break
+        chosen.add(i)
+        per_file[name] = per_file.get(name, 0) + 1
+
+    kept = [d for i, d in enumerate(docs) if i in chosen]
+    return kept, len(docs) - len(kept), per_file
+
+
+def search(query, top_k, per_doc_cap=3, skip_coverage=False,
+           retrieve_k=None, quota=True):
     pipe = PIPE.get("pipe")
     doc_ids = PIPE.get("doc_ids") or []
     if pipe is None:
         raise RuntimeError("索引未就绪")
     t0_search = time.time()
+    total_cap = max(1, min(int(top_k or TOP_K_DEFAULT), 30))
+    wide = max(total_cap, min(int(retrieve_k or RETRIEVE_K_DEFAULT), 200))
     with LOCK:
-        pipe.top_k = max(1, min(int(top_k or TOP_K_DEFAULT), 12))
+        pipe.top_k = wide
         docs = pipe.run(text=query, doc_ids=doc_ids)
-        coverage = judge_coverage(query, docs)
-        LOG.info("检索 | query=%s | top_k=%d | 命中=%d | 覆盖=%s | 耗时=%.2fs",
-                 q_safe(query), pipe.top_k, len(docs or []),
-                 coverage.get("status"), time.time() - t0_search)
+        raw_n = len(docs or [])
+        if quota:
+            docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
+        else:
+            docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
+            dropped_cap, per_file = raw_n - len(docs), {}
+        coverage = judge_coverage(query, docs) if not skip_coverage else {"status": "skipped"}
+        LOG.info("检索 | query=%s | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d | 耗时=%.2fs",
+                 q_safe(query), raw_n, len(docs or []), len(per_file or {}),
+                 coverage.get("status"), dropped_cap, time.time() - t0_search)
         items = []
         for idx, d in enumerate(docs or [], start=1):
             text = getattr(d, "text", "") or ""
@@ -322,6 +418,11 @@ def search(query, top_k):
                     "doc_no": "",
                     "score": float(getattr(d, "score", 0) or 0),
                     "subject_match": coverage.get("subject_match", {}).get(str(idx)),
+                    "chunk_id": md.get("id") or md.get("doc_id") or "",
+                    "file_name": name,
+                    "section_title": section_title(text),
+                    "section_path": str(md.get("section_path") or ""),
+                    "is_section": _is_section(d),
                 }
             )
         # 向量检索故障是静默的：索引重建时若中途中断，文档库有 chunk 而向量库仍是旧的，
@@ -330,7 +431,10 @@ def search(query, top_k):
             vs_count = pipe.VS.count() if getattr(pipe, "VS", None) else "?"
             LOG.warning("向量检索无结果（分数全为 -1）：向量库可能与文档库不同步，"
                         "当前向量数=%s", vs_count)
-        return items, coverage
+        stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
+                 "dropped_cap": dropped_cap, "per_file": per_file,
+                 "retrieve_k": wide, "quota_on": bool(quota)}
+        return items, coverage, stats
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -369,12 +473,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "empty query", "items": []}, 400)
         t0 = time.time()
         try:
-            items, coverage = search(q, body.get("top_k"))
+            items, coverage, stats = search(
+                q,
+                body.get("top_k"),
+                per_doc_cap=body.get("per_doc_cap", 3),
+                skip_coverage=bool(body.get("skip_coverage")),
+                retrieve_k=body.get("retrieve_k"),
+                quota=body.get("quota", True) is not False,
+            )
         except Exception as exc:
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
         return self._json({"ok": True, "source": "kotaemon", "count": len(items),
                            "elapsed": round(time.time() - t0, 2),
-                           "coverage": coverage, "items": items})
+                           "coverage": coverage, "stats": stats, "items": items})
 
 
 def main():
