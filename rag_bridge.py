@@ -113,6 +113,15 @@ if not LOG.handlers:
 STATE = {"ready": False, "error": None, "docs": 0, "sources": [], "init_seconds": None}
 LOCK = threading.Lock()
 PIPE = {}
+# 按检索模式各存一个管线实例。theflow 的 Node 结果按依赖缓存，
+# 同一实例 run() 之后再改 retrieval_mode 不会重建 vector_retrieval，
+# 改动静默无效；只能换实例。
+# 默认 vector：5 题实测中，hybrid 把口语转录的泛化段顶到前面（火星题被判 full、
+# 北京小学题取到身份规划段），vector 的命中段更贴题且快 2—4 倍。逐次请求可用
+# body.mode 覆盖（hybrid/vector/text），用于 A/B。
+PIPES = {}
+MODE_DEFAULT = os.environ.get("RAG_RETRIEVAL_MODE", "vector")
+MODE_CHOICES = ("hybrid", "vector", "text")
 
 
 def pin_windows_runtime():
@@ -242,6 +251,33 @@ def judge_coverage(query, docs):
         return empty
 
 
+def _build_pipe(mode):
+    """按检索模式新建一个管线实例（模式是实例属性，不能热改）。"""
+    from ktem.index.file.pipelines import DocumentRetrievalPipeline
+
+    s = dict(PIPE["settings"])
+    s["retrieval_mode"] = mode
+    pipe = DocumentRetrievalPipeline.get_pipeline(s, PIPE["config"], PIPE["doc_ids"])
+    res = PIPE["res"]
+    pipe.Source = res["Source"]
+    pipe.Index = res["Index"]
+    pipe.VS = res["VS"]
+    pipe.DS = res["DS"]
+    pipe.FSPath = res["fs_path"]
+    pipe.user_id = "default"
+    return pipe
+
+
+def _get_pipe(mode):
+    m = str(mode or MODE_DEFAULT).lower()
+    if m not in MODE_CHOICES:
+        m = MODE_DEFAULT
+    if m not in PIPES:
+        PIPES[m] = _build_pipe(m)
+        LOG.info("已建检索管线 | 模式=%s", m)
+    return PIPES[m]
+
+
 def init_engine():
     t0 = time.time()
     try:
@@ -272,24 +308,32 @@ def init_engine():
         us["num_retrieval"] = max(TOP_K_DEFAULT, 5)
         us["use_reranking"] = False
         us["use_llm_reranking"] = False
-        us["retrieval_mode"] = "hybrid"
+        us["retrieval_mode"] = MODE_DEFAULT
 
-        pipe = DocumentRetrievalPipeline.get_pipeline(us, idx.config, doc_ids)
-        pipe.Source = idx._resources["Source"]
-        pipe.Index = idx._resources["Index"]
-        pipe.VS = idx._vs
-        pipe.DS = idx._docstore
-        pipe.FSPath = idx._fs_path
-        pipe.user_id = "default"
+        PIPE.update({
+            "settings": us,
+            "config": idx.config,
+            "doc_ids": doc_ids,
+            "names": names,
+            "res": {
+                "Source": idx._resources["Source"],
+                "Index": idx._resources["Index"],
+                "VS": idx._vs,
+                "DS": idx._docstore,
+                "fs_path": idx._fs_path,
+            },
+        })
+        PIPE["pipe"] = _build_pipe(MODE_DEFAULT)
 
-        PIPE.update({"pipe": pipe, "doc_ids": doc_ids, "names": names})
         STATE.update(
             ready=True,
             docs=len(doc_ids),
             sources=list(names.values()),
             init_seconds=round(time.time() - t0, 1),
+            mode=MODE_DEFAULT,
         )
-        LOG.info("就绪，用时 %.1fs，监听 http://127.0.0.1:%d/ | 日志目录=%s", time.time() - t0, PORT, _LOG_DIR)
+        LOG.info("就绪，用时 %.1fs，模式=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
+                 time.time() - t0, MODE_DEFAULT, PORT, _LOG_DIR)
     except Exception as exc:
         STATE["error"] = "%s: %s" % (type(exc).__name__, exc)
         LOG.error("初始化失败：%s", STATE["error"])
@@ -376,11 +420,11 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
 
 
 def search(query, top_k, per_doc_cap=3, skip_coverage=False,
-           retrieve_k=None, quota=True):
-    pipe = PIPE.get("pipe")
+           retrieve_k=None, quota=True, mode=None):
     doc_ids = PIPE.get("doc_ids") or []
-    if pipe is None:
+    if not PIPE.get("pipe"):
         raise RuntimeError("索引未就绪")
+    pipe = _get_pipe(mode)
     t0_search = time.time()
     total_cap = max(1, min(int(top_k or TOP_K_DEFAULT), 30))
     wide = max(total_cap, min(int(retrieve_k or RETRIEVE_K_DEFAULT), 200))
@@ -394,9 +438,9 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
             dropped_cap, per_file = raw_n - len(docs), {}
         coverage = judge_coverage(query, docs) if not skip_coverage else {"status": "skipped"}
-        LOG.info("检索 | query=%s | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d | 耗时=%.2fs",
-                 q_safe(query), raw_n, len(docs or []), len(per_file or {}),
-                 coverage.get("status"), dropped_cap, time.time() - t0_search)
+        LOG.info("检索 | query=%s | 模式=%s | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d | 耗时=%.2fs",
+                 q_safe(query), str(mode or MODE_DEFAULT).lower(), raw_n, len(docs or []),
+                 len(per_file or {}), coverage.get("status"), dropped_cap, time.time() - t0_search)
         items = []
         for idx, d in enumerate(docs or [], start=1):
             text = getattr(d, "text", "") or ""
@@ -433,7 +477,8 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                         "当前向量数=%s", vs_count)
         stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
                  "dropped_cap": dropped_cap, "per_file": per_file,
-                 "retrieve_k": wide, "quota_on": bool(quota)}
+                 "retrieve_k": wide, "quota_on": bool(quota),
+                 "mode": str(mode or MODE_DEFAULT).lower()}
         return items, coverage, stats
 
 
@@ -480,6 +525,7 @@ class Handler(BaseHTTPRequestHandler):
                 skip_coverage=bool(body.get("skip_coverage")),
                 retrieve_k=body.get("retrieve_k"),
                 quota=body.get("quota", True) is not False,
+                mode=body.get("mode"),
             )
         except Exception as exc:
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
