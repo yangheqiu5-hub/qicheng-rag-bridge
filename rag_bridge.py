@@ -440,9 +440,6 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     docs = list(docs or [])
     if not docs:
         return [], 0, {}
-    if not per_doc_cap or per_doc_cap <= 0:
-        kept = docs[:max(1, int(total_cap or len(docs)))]
-        return kept, len(docs) - len(kept), {}
 
     scores = [float(getattr(d, "score", 0) or 0) for d in docs]
     top = max(scores) if scores else 0
@@ -454,6 +451,15 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
         name = _doc_name(d)
         if name not in best_i or scores[i] > scores[best_i[name]]:
             best_i[name] = i
+
+    # 单文档语料：防「长文档霸榜」的每文件配额退化成自残——86 段召回
+    # 只剩 3 段（文件=1）。只有 1 个文件时跳过配额，按顺序取满 total_cap；
+    # 配额表照填，日志「文件=N」与账本 stats 才不失真。
+    single = len(best_i) <= 1
+    if not per_doc_cap or per_doc_cap <= 0 or single:
+        kept = docs[:max(1, int(total_cap or len(docs)))]
+        per_file = {_doc_name(docs[0]): len(kept)} if single else {}
+        return kept, len(docs) - len(kept), per_file
 
     chosen, per_file = set(), {}
     # 第一轮：每文件一个代表；该文件最高分低于门槛的不保底
