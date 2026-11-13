@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -613,8 +614,38 @@ class Handler(BaseHTTPRequestHandler):
                            "coverage": coverage, "stats": stats, "items": items})
 
 
+class LocalServer(ThreadingHTTPServer):
+    """本地单实例服务（与启程 server.py 同款防双开，known issue #9）。
+
+    Windows 上默认的 SO_REUSEADDR 允许第二个进程绑同一端口且两边都不报错，
+    请求被系统随机分给新旧两个实例——表现为「改了配置重启后行为没变」。
+    关掉 reuse 之后第二个实例会正常抛 OSError；这里再先探测端口，
+    给一句人话提示而不是裸 traceback。
+    """
+
+    allow_reuse_address = False
+    allow_reuse_port = False
+    daemon_threads = True
+
+
+def _port_busy(port):
+    """端口上有没有人在听。只探测连接，不绑定，避免影响 TIME_WAIT。"""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.3)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def main():
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    if _port_busy(PORT):
+        print("端口 %d 已被占用：桥接服务已在运行，本实例退出。" % PORT)
+        print("先关掉旧的 start_rag.bat 窗口再启动。")
+        return
+    server = LocalServer(("127.0.0.1", PORT), Handler)
     threading.Thread(target=init_engine, daemon=True).start()
     print("=" * 56)
     print("  kotaemon 检索桥接")
