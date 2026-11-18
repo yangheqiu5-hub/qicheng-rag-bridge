@@ -879,10 +879,10 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                 }
             )
         # 向量检索故障是静默的：索引重建中断时文档库有 chunk 而向量库还是旧的，
-        # hybrid/vector 模式只剩 BM25 字面匹配，分数全为 -1。这些段的相关性没有
-        # 语义保证，照常返回的话生成侧会拿数学段答语文题（11-12 10:38 实测）。
-        # 这里显式降级：置空 items + 打 degraded 标志，让应用侧按「无资料」作答，
-        # 不再把字面匹配段当真资料喂出去。
+        # hybrid/vector 模式会只剩字面匹配段（无 retrieval_source 且分数全 ≤0）。
+        # 这些段的相关性没有语义保证，照常返回的话生成侧会拿数学段答语文题
+        # （11-12 10:38 实测）。这里显式降级：置空 items + 打 degraded 标志，
+        # 让应用侧按「无资料」作答，不再把字面匹配段当真资料喂出去。
         mode_used = str(mode or MODE_DEFAULT).lower()
         if mode_used not in MODE_CHOICES:
             mode_used = MODE_DEFAULT
@@ -899,7 +899,7 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             degraded = bool(items) and not any(_is_vector_hit(it) for it in items)
         if degraded:
             vs_count = pipe.VS.count() if getattr(pipe, "VS", None) else "?"
-            LOG.error("向量支路无结果（%d 段分数全为 -1，模式=%s，向量数=%s）："
+            LOG.error("向量支路无命中（%d 段全为字面匹配，模式=%s，向量数=%s）："
                       "本次检索按 degraded 降级，不返回字面匹配段",
                       len(items), mode_used, vs_count)
             items = []

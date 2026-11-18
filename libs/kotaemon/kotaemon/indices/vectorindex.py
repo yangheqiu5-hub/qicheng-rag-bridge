@@ -22,14 +22,16 @@ from .rankings import BaseReranking, LLMReranking
 # 例：「校额到校是什么」→「校额到校」；不清洗时 FTS 尾部大量「什么」噪音
 # 与向量命中叠加，RRF 双倍计分会把真正命中的文档顶出配额（2026-11-18 实测）。
 _FTS_STOP = re.compile(
-    r"(什么是|怎么办|怎么样|是什么|是哪些|有哪些|为什么|怎么|如何|什么|哪些|哪个|"
+    r"(什么是|是不是|怎么办|怎么样|是什么|是哪些|有哪些|为什么|怎么|如何|什么|哪些|哪个|"
     r"请问|想问|应该|要不要|值不值得|吗|呢|吧|啊)"
 )
 
 
 def _fts_query(text: str) -> str:
     cleaned = _FTS_STOP.sub(" ", text or "")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" 是，。！？、,.?!:：;；")
+    # 只剥首尾标点和空白，不剥「是」：单独剥会把「是不是统招」错砍成「不是统招」
+    # （code review 抓过；疑问开头的「是不是」已由上面的正则处理）。
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ，。！？、,.?!:：;；")
     return cleaned or (text or "")
 
 VECTOR_STORE_FNAME = "vectorstore"
