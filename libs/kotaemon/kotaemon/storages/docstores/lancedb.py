@@ -7,6 +7,11 @@ from .base import BaseDocumentStore
 
 MAX_DOCS_TO_GET = 10**4
 
+# FTS 带 scope 时的宽取条数：不用 where 预过滤（见 query() 注释），
+# 先取 FTS 前 N 条再在 Python 侧按 id 集合过滤。全库约 4900 块，
+# 1200 约覆盖四分之一；实测单次检索耗时 ~0.1s，可接受。
+FTS_SCOPE_FETCH_K = 1200
+
 # LanceDB 的 FTS 默认分词器（以及上游写死的 en_stem）是给英文用的：
 # 中文没有空格，simple/en_stem 切出来的 token 基本没有意义，全文检索会返回
 # 大量无关块。这里改用 2 字 ngram，不依赖外部分词器。
@@ -94,20 +99,26 @@ class LanceDBDocumentStore(BaseDocumentStore):
     def query(
         self, query: str, top_k: int = 10, doc_ids: Optional[list] = None
     ) -> List[Document]:
-        if doc_ids:
-            id_filter = ", ".join([f"'{_id}'" for _id in doc_ids])
-            query_filter = f"id in ({id_filter})"
-        else:
-            query_filter = None
+        """全文检索。
+
+        带 scope（doc_ids）时**不使用 where 预过滤**：lancedb 0.25.1 的 native
+        FTS + prefilter 有反转 bug（上游 lancedb#3095，修复晚于本版本）——
+        带 where 且 prefilter=True 恒返回 0 条，prefilter=False 又是在全局
+        top-k 内过滤，小 scope 会丢召回。改成「固定宽取 + Python 侧按 id 过滤」：
+        先取 FTS 前 FTS_SCOPE_FETCH_K 条，再按 id 集合过滤、截到 top_k。
+        2026-11-18 实测：清掉重复语料后无 where 的 limit 已稳定
+        （100/400/600/1200 各跑三次结果一致），不再依赖 where 的过滤能力。
+        """
         try:
             document_collection = self.db_connection.open_table(self.collection_name)
-            if query_filter:
-                docs = (
+            if doc_ids:
+                fetched = (
                     document_collection.search(query, query_type="fts")
-                    .where(query_filter, prefilter=True)
-                    .limit(top_k)
+                    .limit(max(int(top_k), FTS_SCOPE_FETCH_K))
                     .to_list()
                 )
+                wanted = set(doc_ids)
+                docs = [doc for doc in fetched if doc["id"] in wanted][: int(top_k)]
             else:
                 docs = (
                     document_collection.search(query, query_type="fts")

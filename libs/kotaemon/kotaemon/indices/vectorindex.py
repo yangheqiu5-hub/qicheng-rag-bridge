@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -13,6 +14,23 @@ from kotaemon.storages import BaseDocumentStore, BaseVectorStore
 
 from .base import BaseIndexing, BaseRetrieval
 from .rankings import BaseReranking, LLMReranking
+
+# FTS 查询清洗：中文 2-gram 会把「什么/怎么/如何」这类疑问词也当成检索信号，
+# 软问题会被通用 bigram 带到无关文档（分析文档 F7 实测：「孩子想学医怎么选科」
+# 跑到集成电路）。这里只清洗全文检索的查询词，向量查询保持原句——
+# 语义检索需要完整问句，去掉疑问词反而丢上下文。
+# 例：「校额到校是什么」→「校额到校」；不清洗时 FTS 尾部大量「什么」噪音
+# 与向量命中叠加，RRF 双倍计分会把真正命中的文档顶出配额（2026-11-18 实测）。
+_FTS_STOP = re.compile(
+    r"(什么是|怎么办|怎么样|是什么|是哪些|有哪些|为什么|怎么|如何|什么|哪些|哪个|"
+    r"请问|想问|应该|要不要|值不值得|吗|呢|吧|啊)"
+)
+
+
+def _fts_query(text: str) -> str:
+    cleaned = _FTS_STOP.sub(" ", text or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" 是，。！？、,.?!:：;；")
+    return cleaned or (text or "")
 
 VECTOR_STORE_FNAME = "vectorstore"
 DOC_STORE_FNAME = "docstore"
@@ -176,7 +194,7 @@ class VectorRetrieval(BaseRetrieval):
                 for doc, score in zip(docs, scores)
             ]
         elif self.retrieval_mode == "text":
-            query = text.text if isinstance(text, Document) else text
+            query = _fts_query(text.text if isinstance(text, Document) else text)
             docs = []
             if scope:
                 docs = self.doc_store.query(
@@ -204,16 +222,20 @@ class VectorRetrieval(BaseRetrieval):
 
             # full-text search section
             ds_docs: list[RetrievedDocument] = []
+            ds_err: list[str] = []
 
             def query_docstore():
                 nonlocal ds_docs
 
                 assert self.doc_store is not None
-                query = text.text if isinstance(text, Document) else text
+                query = _fts_query(text.text if isinstance(text, Document) else text)
                 if scope:
-                    ds_docs = self.doc_store.query(
-                        query, top_k=top_k_first_round, doc_ids=scope
-                    )
+                    try:
+                        ds_docs = self.doc_store.query(
+                            query, top_k=top_k_first_round, doc_ids=scope
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 线程内异常必须冒泡
+                        ds_err.append("%s: %s" % (type(exc).__name__, exc))
 
             vs_query_thread = threading.Thread(target=query_vectorstore)
             ds_query_thread = threading.Thread(target=query_docstore)
@@ -224,29 +246,54 @@ class VectorRetrieval(BaseRetrieval):
             vs_query_thread.join()
             ds_query_thread.join()
 
+            if ds_err:
+                # 线程里的异常不能静默：全文支路失败时至少留下痕迹，
+                # 本轮退化为纯向量结果（与旧行为一致），不阻断回答。
+                print(f"[hybrid] docstore fts query failed: {ds_err[0]}")
+
             # Reciprocal Rank Fusion（RRF）：上游实现把所有全文检索结果排在
             # 向量结果前面再截断到 top_k，只要全文结果够 top_k 条，向量结果就
             # 一条都进不来（表现为 hybrid 退化成纯 FTS）。这里改为按排名融合，
             # 去重也改成比较 doc_id（原来的 `doc not in vs_ids` 是 Document 和
             # 字符串列表比较，永远为真）。
             rrf_k = 60
-            fused: dict[str, list] = {}
+            fused: dict[str, dict] = {}
             for rank, (doc, score) in enumerate(
                 zip(vs_docs, vs_scores), start=1
             ):
-                fused[doc.doc_id] = [doc, 1.0 / (rrf_k + rank), score]
+                fused[doc.doc_id] = {
+                    "doc": doc,
+                    "rrf": 1.0 / (rrf_k + rank),
+                    "score": score,
+                    "source": "vector",
+                }
             for rank, doc in enumerate(ds_docs, start=1):
                 entry = fused.get(doc.doc_id)
                 if entry is None:
-                    fused[doc.doc_id] = [doc, 1.0 / (rrf_k + rank), -1.0]
+                    fused[doc.doc_id] = {
+                        "doc": doc,
+                        "rrf": 1.0 / (rrf_k + rank),
+                        "score": -1.0,
+                        "source": "fts",
+                    }
                 else:
-                    entry[1] += 1.0 / (rrf_k + rank)
+                    entry["rrf"] += 1.0 / (rrf_k + rank)
+                    entry["source"] = "both"
 
-            ordered = sorted(fused.values(), key=lambda item: item[1], reverse=True)
-            result = [
-                RetrievedDocument(**doc.to_dict(), score=score)
-                for doc, _, score in ordered
-            ]
+            ordered = sorted(
+                fused.values(), key=lambda item: item["rrf"], reverse=True
+            )
+            result = []
+            for item in ordered:
+                doc_dict = item["doc"].to_dict()
+                # 融合分与来源必须落进 metadata：桥接的配额门槛、最终挑选和
+                # degraded 判定都靠它区分「向量命中」与「只有关键词命中」。
+                # score 保持原语义（向量相似度；纯 FTS 命中为 -1），兼容旧逻辑。
+                meta = dict(doc_dict.get("metadata") or {})
+                meta["rrf_score"] = round(float(item["rrf"]), 6)
+                meta["retrieval_source"] = item["source"]
+                doc_dict["metadata"] = meta
+                result.append(RetrievedDocument(**doc_dict, score=item["score"]))
             print(f"Got {len(vs_docs)} from vectorstore")
             print(f"Got {len(ds_docs)} from docstore")
 

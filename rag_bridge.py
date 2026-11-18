@@ -6,8 +6,10 @@ kotaemon -> 启程 检索桥接服务
     .venv\\Scripts\\python.exe rag_bridge.py
 
 对外（默认 7871）：
-    GET  /health              -> 就绪状态
-    POST /search {query, top_k} -> {ok, items:[{title, content, source, year, ...}]}
+    GET  /health              -> 就绪状态（含各 agent 的语料份数）
+    POST /search {query, top_k, agent} -> {ok, items:[{title, content, source, year, ...}]}
+
+    agent 决定检索范围（见 kb_scope.json）；不传就是全量，用于自检与 A/B。
 
 设计取舍：
   - 复用 DocumentRetrievalPipeline，而不是直连 Chroma —— 保证 embedding / 分节扩展
@@ -17,6 +19,7 @@ kotaemon -> 启程 检索桥接服务
   - 启动先开 HTTP 再做索引初始化（约 20-80 秒），期间 /search 返回 503，
     调用方据此降级，不会卡死。
 """
+import fnmatch
 import json
 import logging
 import os
@@ -47,6 +50,14 @@ def _ensure_utf8_mode():
 _ensure_utf8_mode()
 
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
+# theflow 的节点缓存默认落在 %TEMP%\theflow_<user>：Windows 清理会把它连缓存带锁一起删掉，
+# 而锁是 diskcache 的磁盘锁，进程被杀就赖着不走（2026-11-17 卡死一整轮入库的原因）。
+# 挪到 app data 目录，跟索引同生共死。必须在 import theflow 之前设 —— CACHE 的 path
+# 在 theflow.settings 导入时就定型了（settings/default.py 的模块级常量）。
+os.environ.setdefault(
+    "THEFLOW_TEMP_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "ktem_app_data", "theflow"),
+)
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 # 章节路由：flowsettings 在 import 时读环境变量，这里先占位，避免改 .env。
@@ -66,10 +77,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _LOCAL_LOG_DIR = os.path.join(_HERE, "logs")
 
 
-def _find_shared_log_dir():
-    env = os.environ.get("QC_LOG_DIR")
-    if env and os.path.isdir(os.path.dirname(env.rstrip("\\/")) or _HERE):
-        return env
+def _find_app_dir():
+    """向上找带 qclog.py + server.py 的兄弟目录：即启程主程序的根。
+
+    日志目录、检索范围映射（data/kb_scope.json）都挂在它下面，一处找到两处用，
+    不再写死绝对路径（写死的 _KB_DIR 已经是教训）。
+    """
     cur = _HERE
     for _ in range(3):
         parent = os.path.dirname(cur)
@@ -82,13 +95,15 @@ def _find_shared_log_dir():
                 if os.path.isfile(os.path.join(cand, "qclog.py")) and os.path.isfile(
                     os.path.join(cand, "server.py")
                 ):
-                    return os.path.join(cand, "logs")
+                    return cand
         except OSError:
             continue
     return None
 
 
-_LOG_DIR = _find_shared_log_dir() or _LOCAL_LOG_DIR
+_APP_DIR = _find_app_dir()
+_LOG_DIR = os.environ.get("QC_LOG_DIR") or (
+    os.path.join(_APP_DIR, "logs") if _APP_DIR else _LOCAL_LOG_DIR)
 try:
     os.makedirs(_LOG_DIR, exist_ok=True)
 except OSError:
@@ -174,6 +189,173 @@ def section_title(text):
     return m.group(1).strip() if m else clean_title(text)
 
 
+# 选科 kb 溯源映射：file_name -> (src_list, credibility, basis)。
+# 背景：build_ingest_corpus.py 烤进正文的"> 来源/可信度"标注行会在 kotaemon
+# 入库的 chunk 切分阶段被剥掉，但 file_name 元数据完整穿过整条管线——
+# 所以检索侧按文件名 join 入库清单.jsonl + sources.jsonl 补回来源字段。
+# 非选科 kb 语料（教育规划营）不在清单里，来源字段保持为空，行为不变。
+_KB_DIR = os.environ.get("KB_SOURCE_DIR", r"D:\项目\261111高中选科\kb")
+_KB_MAP = {}
+_KB_LOADED = False
+_BASIS_DESC = {"own": "逐条核实", "chapter": "章级继承", "doc": "文档级继承"}
+
+
+DADIAN_META = {
+    "org": "国家职业分类大典修订工作委员会",
+    "doc_no": "《中华人民共和国职业分类大典（2022 年版）》",
+    "date": "2022",
+    "credibility": "官方（社会公示稿）",
+}
+
+
+def kb_source_meta(file_name):
+    """按入库文件名查溯源信息；首次调用时懒加载清单。未命中返回 None。
+
+    「大典-」开头的是由 gen_dadian_md.py 从职业字典生成的语料，不在入库清单里，
+    直接返回固定溯源（同一本书、同一版本），保证依据链五字段不空。
+    """
+    global _KB_LOADED, _KB_MAP
+    if (file_name or "").startswith("大典-"):
+        src = {"src_id": "dadian2022", "issuer": DADIAN_META["org"],
+               "published": DADIAN_META["date"], "doc_no": DADIAN_META["doc_no"]}
+        return {"src_list": [src], "credibility": DADIAN_META["credibility"], "basis": "doc"}
+    if not _KB_LOADED:
+        _KB_LOADED = True
+        try:
+            manifest = {}
+            with open(os.path.join(_KB_DIR, "rag入库包", "入库清单.jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        row = json.loads(line)
+                        manifest[row["file"]] = row
+            srcs = {}
+            with open(os.path.join(_KB_DIR, "sources.jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        s = json.loads(line)
+                        srcs[s["src_id"]] = s
+            for fname, row in manifest.items():
+                ids = row.get("src_ids") or []
+                _KB_MAP[fname] = {
+                    "src_list": [srcs[s] for s in ids if s in srcs],
+                    "credibility": row.get("credibility") or "",
+                    "basis": row.get("credibility_basis") or "doc",
+                }
+            LOG.info("溯源清单已加载：%d 个文件", len(_KB_MAP))
+        except OSError as exc:
+            LOG.warning("溯源清单加载失败，来源字段将为空：%s", exc)
+    return _KB_MAP.get(file_name or "")
+
+
+def fmt_kb_meta(meta):
+    """把一条 chunk 的溯源信息压成 (org, doc_no, publish_date, credibility, links)。
+
+    来源最多展示 3 条文号，超出收进"等 N 份"；可信度必须带精度标注，
+    章级/文档级继承不算逐条核实，照实写。
+    links 是按文号配对的官方链接（最多 3 条、去重），给生成侧做可核实溯源用；
+    没有链接的来源不编造，保持空列表。
+    """
+    srcs = meta.get("src_list") or []
+    basis = meta.get("basis") or "doc"
+    cred = meta.get("credibility") or ""
+    label = "%s（%s）" % (cred, _BASIS_DESC.get(basis, basis)) if cred else ""
+
+    nos = [s.get("doc_no") for s in srcs if s.get("doc_no")]
+    doc_no = "；".join(nos[:3])
+    if len(srcs) > 3:
+        doc_no = (doc_no + "；" if doc_no else "") + "等 %d 份" % len(srcs)
+
+    primary = srcs[0] if srcs else {}
+    org = primary.get("issuer") or ""
+    date = primary.get("published") or ""
+    if not re.match(r"^20\d{2}-\d{2}-\d{2}$", date):
+        date = ""
+
+    # 链接按来源顺序取，跟上面的文号顺序一致，模型看到 "文号 -> 链接" 才能对上句子。
+    # 只认 http(s) 开头的，避免把清单里的占位文本当链接传出去。
+    links, seen = [], set()
+    for s in srcs:
+        url = (s.get("url") or "").strip()
+        if not url.startswith("http") or url in seen:
+            continue
+        seen.add(url)
+        links.append({
+            "no": s.get("doc_no") or "",
+            # 没有文号的来源（如考试院发布页）靠标题自说明，否则模型看到一条裸链接不知道是什么
+            "title": (s.get("title") or "")[:40],
+            "url": url,
+        })
+        if len(links) >= 3:
+            break
+    return org, doc_no, date, label, links
+
+
+# --- 检索范围：agent → 语料子集 ---
+# kb_scope.json 声明每个 agent 能看哪些语料（glob 相对 doc/ruku）；shared 合并进每个 agent。
+# 过滤靠给 pipe.run 传 doc_ids：kotaemon 会转成 MetadataFilters(file_id IN ...)，
+# 在召回前就切断，与物理隔离等价，不需要建多个索引。
+# 语料目录与 upload_kotaemon.py 的 SOURCE_DIR 保持一致，改一处别忘另一处。
+_PROJECT_DIR = os.path.dirname(_APP_DIR) if _APP_DIR else _HERE
+_RUKU_DIR = os.environ.get("KB_RUKU_DIR") or os.path.join(_PROJECT_DIR, "doc", "ruku")
+_SCOPE_JSON = os.environ.get("KB_SCOPE_JSON") or (
+    os.path.join(_APP_DIR, "data", "kb_scope.json") if _APP_DIR else "")
+_SCOPE = {"mtime": None, "agents": {}, "warned": ""}
+
+
+def _rel_md_files(root):
+    """入库目录下所有 .md 的相对路径（统一 / 分隔）。"""
+    out = []
+    for dirpath, _dirs, names in os.walk(root):
+        for n in names:
+            if n.lower().endswith(".md"):
+                p = os.path.relpath(os.path.join(dirpath, n), root)
+                out.append(p.replace("\\", "/"))
+    return out
+
+
+def _scope_table():
+    """agent -> doc_id 列表。按 kb_scope.json 的 mtime 热重载，改映射不用重启桥接。
+
+    kotaemon 只存文件名（Source.name），不保留路径，类别只能靠「扫盘 + 按名字对 doc_id」
+    复原。这里不用 _manifest.json：它是入库时的快照，库和盘一旦漂移就会拿着旧账查。
+    fnmatch 的 * 跨 / 匹配，所以 `规划/*.md` 等于「规划下所有层级」。
+    返回 None = 映射不可用（文件缺失/解析失败），调用方按全量检索，行为与接入前一致。
+    """
+    path = _SCOPE_JSON
+    try:
+        mtime = os.path.getmtime(path)
+    except OSError as exc:
+        if _SCOPE["warned"] != "miss":
+            _SCOPE["warned"] = "miss"
+            LOG.warning("范围映射不存在（%s），所有 agent 按全量检索：%s", path, exc)
+        return None
+    if _SCOPE["mtime"] == mtime:
+        return _SCOPE["agents"]
+    try:
+        with open(path, encoding="utf-8") as f:
+            decl = json.load(f)
+    except (OSError, ValueError) as exc:
+        _SCOPE["warned"] = "bad"
+        LOG.error("范围映射读取失败，沿用上一次结果：%s", exc)
+        return _SCOPE["agents"] or None
+
+    fid = {}
+    for did, name in (PIPE.get("names") or {}).items():
+        fid.setdefault(name, []).append(did)
+    files = _rel_md_files(_RUKU_DIR)
+    shared = [p for p in (decl.get("shared") or []) if p]
+    table = {}
+    for agent, pats in (decl.get("agents") or {}).items():
+        pats = list(pats or []) + shared
+        names = {f.rsplit("/", 1)[-1] for f in files
+                 if any(fnmatch.fnmatchcase(f, p) for p in pats)}
+        table[agent] = sorted({d for n in names for d in fid.get(n, [])})
+    _SCOPE.update(mtime=mtime, agents=table, warned="")
+    LOG.info("范围映射已加载（语料 %d 份）：%s",
+             len(files), "，".join("%s=%d" % (k, len(v)) for k, v in sorted(table.items())))
+    return table
+
+
 _SLOT_CACHE = {}
 
 # 学段前缀：抽主体用。不剥掉它，「高中语文」的实体头是「高中」，
@@ -191,6 +373,24 @@ def _grams(text, n=2):
     return {s[i:i + n] for i in range(len(s) - n + 1)}
 
 
+# 时间限定词不算主体：口语问「今年北京的选科政策是什么」时，确定性回退会把
+# 「今年」和地区粘成一个主体「今年北京」，覆盖判定按 2-gram 要求命中「今年」
+# （普通话料里没有这个词），于是北京选科 30 段全被判跑题、按「无资料」作答
+# （2026-11-18 实测）。LLM 抽取偶尔也会把年份并进主体，统一在这里剥掉。
+_TIME_QUALIFIER = re.compile(
+    r"(?:19|20)\d{2}\s*年(?:度)?|今年|去年|明年|前年|当年|本年|近几年|近年|这两年")
+
+
+def _strip_time_qualifiers(subjects):
+    """把时间限定从主体里剥掉（「今年北京」→「北京」），剥空的丢弃。"""
+    out = []
+    for item in subjects or []:
+        text = _TIME_QUALIFIER.sub("", str(item or "")).strip()
+        if len(text) >= 2 and text not in out:
+            out.append(text)
+    return out
+
+
 def plan_slots(query):
     """主体/属性槽位；优先 LLM（与 kotaemon 界面同一套），失败退回确定性切分。
 
@@ -206,6 +406,12 @@ def plan_slots(query):
     except Exception as exc:
         LOG.warning("LLM 槽位抽取失败，退回确定性切分：%s: %s", type(exc).__name__, exc)
         slots = SlotPlanner(use_llm=False).run(query)
+    raw_subjects = list((slots or {}).get("subject") or [])
+    subjects = _strip_time_qualifiers(raw_subjects)
+    if subjects != raw_subjects:
+        LOG.info("槽位主体剥离时间限定：%s → %s", raw_subjects, subjects)
+        slots = dict(slots)
+        slots["subject"] = subjects
     if len(_SLOT_CACHE) > 128:
         _SLOT_CACHE.clear()
     _SLOT_CACHE[query] = slots
@@ -357,17 +563,23 @@ def init_engine():
         })
         PIPE["pipe"] = _build_pipe(MODE_DEFAULT)
 
+        # 启动时就把范围映射算一遍：agent 命中 0 份是配置错或语料没入库，
+        # 要在启动日志里炸出来，不能等第一个提问才暴露成「没查到资料」。
+        scope = _scope_table() or {}
         STATE.update(
             ready=True,
             docs=len(doc_ids),
             sources=list(names.values()),
             init_seconds=round(time.time() - t0, 1),
             mode=MODE_DEFAULT,
+            scope={k: len(v) for k, v in sorted(scope.items())},
             vector_ok=_canary_probe(PIPE["pipe"], doc_ids),
+            fts_ok=_fts_canary_probe(),
         )
-        LOG.info("就绪，用时 %.1fs，模式=%s，向量=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
+        LOG.info("就绪，用时 %.1fs，模式=%s，向量=%s，全文=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
                  time.time() - t0, MODE_DEFAULT,
-                 "正常" if STATE.get("vector_ok") else "异常（见上）", PORT, _LOG_DIR)
+                 _probe_text(STATE.get("vector_ok")),
+                 _probe_text(STATE.get("fts_ok")), PORT, _LOG_DIR)
     except Exception as exc:
         STATE["error"] = "%s: %s" % (type(exc).__name__, exc)
         LOG.error("初始化失败：%s", STATE["error"])
@@ -402,6 +614,40 @@ def _canary_probe(pipe, doc_ids):
         return None
 
 
+def _probe_text(value):
+    """自检状态转人话：True=正常，None=未测，False=异常。"""
+    if value is True:
+        return "正常"
+    return "未测" if value is None else "异常（见上）"
+
+
+def _fts_canary_probe():
+    """启动时自检全文支路（分析文档 F8）：一句固定查询走 docstore FTS，0 条即异常。
+
+    专抓「向量正常、FTS 静默失效」：lancedb 预过滤 bug、FTS 索引缺失或
+    未覆盖全量数据，都会让这里空手。不探的话要等 hybrid 上线才发现，
+    而默认 vector 模式下 FTS 坏了也看不出来。
+    这里不带 scope（传文件 id 会与 docstore 的块 id 对不上）；scope 过滤
+    路径由真实检索验证（/search mode=text 带 agent）。
+    返回 None = 无法判定（docstore 未挂载/异常）。
+    """
+    ds = (PIPE.get("res") or {}).get("DS")
+    if not ds:
+        return None
+    try:
+        docs = ds.query("北京市义务教育入学政策", top_k=5)
+        ok = bool(docs)
+        if ok:
+            LOG.info("canary 探针：全文支路正常（命中 %d 条）", len(docs))
+        else:
+            LOG.error("canary 探针：全文支路无结果——FTS 索引缺失或查询失效，"
+                      "hybrid 将只剩向量支路（检查 lancedb 版本与 text_idx）")
+        return ok
+    except Exception as exc:
+        LOG.warning("FTS canary 探针失败（不影响启动）：%s: %s", type(exc).__name__, exc)
+        return None
+
+
 def _doc_name(d):
     md = getattr(d, "metadata", {}) or {}
     return md.get("file_name") or md.get("source") or ""
@@ -410,6 +656,28 @@ def _doc_name(d):
 def _is_section(d):
     md = getattr(d, "metadata", {}) or {}
     return str(md.get("relation_type") or "") == "section"
+
+
+# 各章末尾的「参考来源清单」是纯 URL 表（机构名 + 文章名 + 链接），不含任何知识内容。
+# 向量表征极度泛化，几乎任何问题都能蹭进前排：11-16 实测问「什么时候报名补报」，
+# 第 3、6 位都是清单，真正的 13-192 排第 7；即使排到第一，生成侧读到的也只有一堆链接。
+# 默认从候选池剔除；只有查询本身在问出处时才保留，免得答不了「官方原文在哪」这类问题。
+_SOURCE_LIST_RE = re.compile(r"参考来源清单")
+_SOURCE_ASK_RE = re.compile(r"参考来源|来源清单|链接|原文|出处|官方文件|哪份文件|文号")
+
+
+def _drop_source_lists(docs, query):
+    """剔除「参考来源清单」类噪音段。返回 (保留, 剔除数)。
+
+    按文件名判断而非内容：这 9 份文件的命名由整理产出模板固定，是确定性规则；
+    按正文 URL 占比判断反而会误伤 04 模块里带表格的正文。
+    """
+    if not docs:
+        return docs, 0
+    if _SOURCE_ASK_RE.search(query or ""):
+        return docs, 0
+    kept = [d for d in docs if not _SOURCE_LIST_RE.search(_doc_name(d))]
+    return kept, len(docs) - len(kept)
 
 
 def _cap_per_doc(docs, cap):
@@ -427,6 +695,12 @@ def _cap_per_doc(docs, cap):
     return kept
 
 
+def _retrieval_source(d):
+    """文档的召回来源（vector / fts / both）；旧索引无标记时返回空串。"""
+    md = getattr(d, "metadata", {}) or {}
+    return str(md.get("retrieval_source") or "")
+
+
 def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     """按文件分名额，返回 (保留, 限流丢弃数, 每文件段数)。
 
@@ -436,13 +710,21 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
       第二轮 按原顺序补到每文件 per_doc_cap，总数到 total_cap 即停。
     保底带分数门槛：该文件最高分 < 全局最高分 × min_score_ratio 的不参与保底，
     免得把明显不相关的文件硬塞进池子。
+
+    混合检索的两条通道：只被关键词命中的段（retrieval_source="fts"，score=-1）
+    不参与向量分门槛——它们的价值恰恰是「向量没召回、关键词能召回」，
+    按原始分比会被系统性丢弃（分析文档 F4）。FTS-only 段每文件保底 1 段、
+    按 RRF 顺序补位；向量段仍按全局最高分 × 比例设门槛。
     """
     docs = list(docs or [])
     if not docs:
         return [], 0, {}
 
     scores = [float(getattr(d, "score", 0) or 0) for d in docs]
-    top = max(scores) if scores else 0
+    srcs = [_retrieval_source(d) for d in docs]
+    # 门槛只看向量段：FTS-only 的 -1 不参与最高分计算，也不受门槛约束
+    vs_scores = [scores[i] for i in range(len(docs)) if srcs[i] != "fts"]
+    top = max(vs_scores) if vs_scores else 0
     floor = top * float(min_score_ratio) if top > 0 else None
     # 每个文件挑最高分的那一段做代表：按原顺序取第一个会把 0 分的
     # 整节文档/表格段选进来，正片被顶掉。
@@ -461,20 +743,33 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
         per_file = {_doc_name(docs[0]): len(kept)} if single else {}
         return kept, len(docs) - len(kept), per_file
 
+    # 混合检索：管线返回的列表已按 RRF 排好序，且每条都带来源标记。
+    # 这时不能走「两轮配额」——第一轮按文件保底会把 total_cap 用光
+    # （文件数 ≥ 30 时第二轮根本轮不到），把 RRF 精选出来的关键词命中段
+    # 全部挤掉（2026-11-18 实测：「校额到校」6 条 both 全被丢）。
+    # 有融合标记时直接按 RRF 顺序做每文件限额。
+    if any(_retrieval_source(d) for d in docs):
+        kept = _cap_per_doc(docs, per_doc_cap)[:max(1, int(total_cap or len(docs)))]
+        per_file = {}
+        for d in kept:
+            name = _doc_name(d)
+            per_file[name] = per_file.get(name, 0) + 1
+        return kept, len(docs) - len(kept), per_file
+
     chosen, per_file = set(), {}
-    # 第一轮：每文件一个代表；该文件最高分低于门槛的不保底
+    # 第一轮：每文件一个代表；向量段低于门槛的不保底，FTS-only 段不受门槛约束
     for name, i in best_i.items():
-        if floor is not None and scores[i] < floor:
+        if srcs[i] != "fts" and floor is not None and scores[i] < floor:
             continue
         if len(chosen) >= total_cap:
             break
         chosen.add(i)
         per_file[name] = 1
-    # 第二轮：按原顺序补位，同样过门槛
+    # 第二轮：按原顺序补位；向量段过门槛，FTS-only 段不限分
     for i, d in enumerate(docs):
         if i in chosen:
             continue
-        if floor is not None and scores[i] < floor:
+        if srcs[i] != "fts" and floor is not None and scores[i] < floor:
             continue
         name = _doc_name(d)
         if per_file.get(name, 0) >= per_doc_cap:
@@ -489,47 +784,92 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
 
 
 def search(query, top_k, per_doc_cap=3, skip_coverage=False,
-           retrieve_k=None, quota=True, mode=None):
+           retrieve_k=None, quota=True, mode=None, agent=None):
     doc_ids = PIPE.get("doc_ids") or []
     if not PIPE.get("pipe"):
         raise RuntimeError("索引未就绪")
+    # 范围收敛：给了 agent 就只看该 agent 的语料。声明了却一份都对不上时返回空，
+    # 绝不回退全量——回退等于把刚装上的隔离拆掉，还会把「语料没入库/glob 写错」
+    # 这条真问题掩盖成一句「没查到资料」。
+    scope = {"agent": None, "docs": len(doc_ids)}
+    if agent:
+        table = _scope_table()
+        ids = (table or {}).get(agent)
+        if ids is None:
+            LOG.warning("范围映射里没有 agent=%s，按全量检索（检查 kb_scope.json 的键名）", agent)
+        else:
+            doc_ids = ids
+            scope = {"agent": agent, "docs": len(ids)}
+            if not ids:
+                LOG.error("范围映射命中 0 份 | agent=%s —— 语料未入库或 glob 写错，本次按无资料返回", agent)
     pipe = _get_pipe(mode)
     t0_search = time.time()
     total_cap = max(1, min(int(top_k or TOP_K_DEFAULT), 30))
     wide = max(total_cap, min(int(retrieve_k or RETRIEVE_K_DEFAULT), 200))
     with LOCK:
-        pipe.top_k = wide
-        docs = pipe.run(text=query, doc_ids=doc_ids)
+        if doc_ids:
+            pipe.top_k = wide
+            docs = pipe.run(text=query, doc_ids=doc_ids)
+        else:
+            docs = []
         raw_n = len(docs or [])
+        docs, dropped_noise = _drop_source_lists(docs, query)
         if quota:
             docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
         else:
             docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
             dropped_cap, per_file = raw_n - len(docs), {}
-        coverage = judge_coverage(query, docs) if not skip_coverage else {"status": "skipped"}
-        LOG.info("检索 | query=%s | 模式=%s | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d | 耗时=%.2fs",
-                 q_safe(query), str(mode or MODE_DEFAULT).lower(), raw_n, len(docs or []),
-                 len(per_file or {}), coverage.get("status"), dropped_cap, time.time() - t0_search)
+        if skip_coverage:
+            coverage = {"status": "skipped"}
+        elif docs:
+            coverage = judge_coverage(query, docs)
+        else:
+            coverage = {"status": "none", "subjects": [], "attributes": [],
+                        "missing": [], "usable_scope": [], "subject_match": {}}
+        LOG.info("检索 | query=%s | 模式=%s | 范围=%s/%d 份 | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d 噪音=%d | 耗时=%.2fs",
+                 q_safe(query), str(mode or MODE_DEFAULT).lower(), scope["agent"] or "-", scope["docs"],
+                 raw_n, len(docs or []),
+                 len(per_file or {}), coverage.get("status"), dropped_cap, dropped_noise,
+                 time.time() - t0_search)
         items = []
         for idx, d in enumerate(docs or [], start=1):
             text = getattr(d, "text", "") or ""
             md = getattr(d, "metadata", {}) or {}
             name = md.get("file_name") or md.get("source") or ""
-            title = clean_title(text) or name or "片段"
+            # 选科 kb 的切片头是"【文档】《文件名》：标题"（见 contextual.py），
+            # 卡片头里的原标题比文件名干净，能提出来就优先用
+            m_card = re.match(r"^【文档】《(.+?)》：(.+)", text)
+            if m_card and m_card.group(2).strip():
+                title = m_card.group(2).strip()
+            else:
+                title = clean_title(text) or name or "片段"
             source = name
             page = md.get("page_label")
             if page:
                 source = "%s（第 %s 页）" % (source, page)
+            kb_meta = kb_source_meta(name)
+            if kb_meta:
+                org, doc_no, publish_date, credibility, links = fmt_kb_meta(kb_meta)
+            else:
+                org = doc_no = publish_date = credibility = ""
+                links = []
             items.append(
                 {
                     "title": title[:90],
                     "content": text[:1200],
                     "source": source,
                     "year": guess_year(name, text),
-                    "publish_date": "",
-                    "org": "",
-                    "doc_no": "",
+                    "publish_date": publish_date,
+                    "org": org,
+                    "doc_no": doc_no,
+                    "credibility": credibility,
+                    "links": links,
                     "score": float(getattr(d, "score", 0) or 0),
+                    # 融合分与来源：应用侧 _pick_diverse 靠它区分「向量命中」
+                    # 与「只有关键词命中」，不再按原始分一刀切（分析文档 F5）
+                    "rrf_score": (md.get("rrf_score")
+                                  if isinstance(md.get("rrf_score"), (int, float)) else None),
+                    "retrieval_source": str(md.get("retrieval_source") or ""),
                     "subject_match": coverage.get("subject_match", {}).get(str(idx)),
                     "chunk_id": md.get("id") or md.get("doc_id") or "",
                     "file_name": name,
@@ -546,7 +886,17 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         mode_used = str(mode or MODE_DEFAULT).lower()
         if mode_used not in MODE_CHOICES:
             mode_used = MODE_DEFAULT
-        degraded = bool(items) and mode_used != "text" and not any(it["score"] > 0 for it in items)
+        # 降级判定看「向量支路是否空手」这一事实，而不是分数正负：
+        # hybrid 下 FTS-only 段 score=-1 是正常现象，不能因此把整批清空。
+        if mode_used == "text":
+            degraded = False
+        else:
+            def _is_vector_hit(it):
+                src = str(it.get("retrieval_source") or "")
+                if src:
+                    return src in ("vector", "both")
+                return float(it.get("score") or 0) > 0
+            degraded = bool(items) and not any(_is_vector_hit(it) for it in items)
         if degraded:
             vs_count = pipe.VS.count() if getattr(pipe, "VS", None) else "?"
             LOG.error("向量支路无结果（%d 段分数全为 -1，模式=%s，向量数=%s）："
@@ -560,10 +910,13 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             STATE["vector_ok"] = False
         elif mode_used != "text" and items:
             STATE["vector_ok"] = True
+        fts_kept = sum(1 for d in (docs or []) if _retrieval_source(d) == "fts")
+        # raw = quota + dropped_cap + dropped_noise（噪音在配额前就剔除了）
         stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
-                 "dropped_cap": dropped_cap, "per_file": per_file,
+                 "dropped_cap": dropped_cap, "dropped_noise": dropped_noise,
+                 "per_file": per_file, "fts_kept": fts_kept,
                  "retrieve_k": wide, "quota_on": bool(quota),
-                 "mode": mode_used, "degraded": degraded}
+                 "mode": mode_used, "degraded": degraded, "scope": scope}
         return items, coverage, stats
 
 
@@ -611,6 +964,7 @@ class Handler(BaseHTTPRequestHandler):
                 retrieve_k=body.get("retrieve_k"),
                 quota=body.get("quota", True) is not False,
                 mode=body.get("mode"),
+                agent=(body.get("agent") or "").strip() or None,
             )
         except Exception as exc:
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
