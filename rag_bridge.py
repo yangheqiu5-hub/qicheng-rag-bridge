@@ -6,10 +6,15 @@ kotaemon -> 启程 检索桥接服务
     .venv\\Scripts\\python.exe rag_bridge.py
 
 对外（默认 7871）：
-    GET  /health              -> 就绪状态（含各 agent 的语料份数）
-    POST /search {query, top_k, agent} -> {ok, items:[{title, content, source, year, ...}]}
+    GET  /health              -> 就绪状态（含各 agent 的语料份数、类目份数）
+    POST /search {query, top_k, agent, category_recall}
+                              -> {ok, items:[{title, content, source, year, ...}]}
 
     agent 决定检索范围（见 kb_scope.json）；不传就是全量，用于自检与 A/B。
+    category_recall（如 {"C":24,"P":12,"D":12,"I":8}）= 分类召回（R1）：按类各跑
+    一次子集检索、类内每文件限段、各类截各自配额、跨类去重后合并，合并后单次
+    覆盖判定；携带该参数时忽略 agent 范围（agent 只记日志，由应用侧保证
+    learning/talent 永不下发）。不带该参数时请求路径与旧版完全一致（回归底线）。
 
 设计取舍：
   - 复用 DocumentRetrievalPipeline，而不是直连 Chroma —— 保证 embedding / 分节扩展
@@ -356,6 +361,44 @@ def _scope_table():
     return table
 
 
+# --- 类目表（R1 分类召回）：文件名规则内建分类，不动 kb_scope.json ---
+# 四类：C 选科（NN-NNN_ 编号语料）、P 规划（其余）、D 大典（职业字典语料）、
+# I 集成电路。规则与全库实际分布对得上（285 份 = 179 + 12 + 79 + 15，
+# 2026-11-19 按 doc/ruku 全量核对）；与「往 kb_scope.json 加四类 globs」语义等价，
+# 但不碰共享配置、不给 agent 过滤引入任何新输入。
+_CATEGORY_PREFIXES = (("大典-", "D"), ("集成电路-", "I"))
+_CATEGORY_C_RE = re.compile(r"^\d\d-\d\d\d_")
+
+
+def doc_category(name):
+    """文件名 -> 类目（C 选科 / P 规划 / D 大典 / I 集成电路）。纯函数，供自测复用。"""
+    n = str(name or "")
+    for prefix, cat in _CATEGORY_PREFIXES:
+        if n.startswith(prefix):
+            return cat
+    return "C" if _CATEGORY_C_RE.match(n) else "P"
+
+
+def _category_table():
+    """类目 -> doc_id 列表（全库分类，与 agent 无关）。
+
+    分类召回按这张表取样；kb_scope.json 的 agent 过滤语义不受影响。
+    """
+    table = {}
+    for did, name in (PIPE.get("names") or {}).items():
+        table.setdefault(doc_category(name), []).append(did)
+    return table
+
+
+def _category_counts(names):
+    """/health 的 categories：各类目入库文件数（C/P/D/I）。"""
+    cnt = {}
+    for name in (names or {}).values():
+        cat = doc_category(name)
+        cnt[cat] = cnt.get(cat, 0) + 1
+    return cnt
+
+
 _SLOT_CACHE = {}
 
 # 学段前缀：抽主体用。不剥掉它，「高中语文」的实体头是「高中」，
@@ -389,6 +432,118 @@ def _strip_time_qualifiers(subjects):
         if len(text) >= 2 and text not in out:
             out.append(text)
     return out
+
+
+# 主体前面的口语动词/愿望词：LLM 抽槽位常把「我想学医」整句当主体，
+# 之后按「学医」去找命中率极低，覆盖判定会把整批证据判成跑题（2026-11-19
+# 实测「孩子想学医应该怎么选科」主体=['想学医']，30 段全 False，partial 全剔）。
+_LEAD_VERB = re.compile(
+    r"^(?:我想|我要|我打算|我准备|我希望|考虑|想|要|打算|准备|希望|计划|以后|将来|未来|请问|帮我|麻烦)"
+)
+
+
+def _clean_subjects(subjects):
+    """剥掉主体里的口语前缀；剥不动的（过长/整句）直接丢弃，宁可跳过判定也不误杀。"""
+    out = []
+    for item in subjects or []:
+        text = str(item or "").strip()
+        for _ in range(3):
+            m = _LEAD_VERB.match(text)
+            if not m:
+                break
+            text = text[m.end():].strip()
+        if len(text) < 2 or len(text) > 8 or text in out:
+            continue
+        out.append(text)
+    return out
+
+
+def _doc_key(d):
+    """去重键：优先 chunk id，退回归一化后的正文前 60 字。"""
+    md = getattr(d, "metadata", {}) or {}
+    cid = str(md.get("id") or md.get("doc_id") or "").strip()
+    if cid:
+        return "c:" + cid
+    text = re.sub(r"\s+", "", getattr(d, "text", "") or "")[:60]
+    return "t:%s|%s" % (md.get("file_name") or md.get("source") or "", text)
+
+
+def _doc_name(d):
+    md = getattr(d, "metadata", {}) or {}
+    return str(md.get("file_name") or md.get("source") or "")
+
+
+def _ensure_core(query, docs, core_files, total_cap, pipe):
+    """总览页兜底：检索缺了「定义/定性/算例」类文档时，定向补 1 段放到最前。
+
+    2026-11-19 实测：「北京地区的高中选科政策是怎么样的」向量把讨论段排前，
+    「1.1 北京的制度定性」排 19 名，8 段里没有它，模型据此把北京说成 3+1+2
+    （事实错误）。这类 4 块的定义页是 dense 检索的结构性盲区，只能代码兜。
+    """
+    if not core_files:
+        return docs, []
+    names = PIPE.get("names") or {}
+    present = {_doc_name(d) for d in docs or []}
+    added, cand = [], []
+    for fname in core_files:
+        if fname in present:
+            continue
+        ids = [did for did, name in names.items() if name == fname]
+        if not ids:
+            LOG.warning("核心页不在索引里，跳过补位：%s", fname)
+            continue
+        try:
+            pipe.top_k = max(3, int(getattr(pipe, "top_k", 3) or 3))
+            hits = pipe.run(text=query, doc_ids=ids) or []
+        except Exception as exc:
+            LOG.warning("核心页定向检索失败（%s）：%s", fname, str(exc)[:80])
+            continue
+        best = None
+        for h in hits:
+            if best is None or float(getattr(h, "score", 0) or 0) > float(getattr(best, "score", 0) or 0):
+                best = h
+        if best is None:
+            continue
+        md = dict(getattr(best, "metadata", {}) or {})
+        md["core_backfill"] = True
+        try:
+            best.metadata = md
+        except Exception:
+            pass
+        cand.append((float(getattr(best, "score", 0) or 0), best, fname))
+        present.add(fname)
+    # 缺席的核心页可能有多张（定义/总览/定性/档位表），按定向检索的分数取前 2，
+    # 不按清单顺序取——否则「北京政策」会先补「一句话定义」而把「制度定性」漏掉。
+    cand.sort(key=lambda x: -x[0])
+    for score, best, fname in cand[:2]:
+        added.append(best)
+        LOG.info("核心页补位 | %s | 分数=%.4f", fname, score)
+    if not added:
+        return docs, []
+    keep = list(docs or [])[:max(0, int(total_cap) - len(added))]
+    return added + keep, [_doc_name(d) for d in added]
+
+
+def _dedup_and_order(docs):
+    """只去重，不重排——顺序就是管线给的相关性顺序。
+
+    2026-11-19 实测：候选池 30 段里有 5 对重复（09-177/01-009/09-171/08-160/
+    08-163 各出现两次），重复占掉名额，把「1.1 北京的制度定性」从 16 名推到
+    21 名，所以必须去重。
+
+    但**不能顺手把 score=0 的段后置**：那些是 kotaemon 的 section 级补全段，
+    常常正好是核心定义页（05-053 北京官方到底怎么算、06-102 首都医科大学），
+    后置会让它们直接掉出 30 段候选池（实测赋分题核心段从第 3 名变成未召回、
+    学医题从第 2 名掉到第 10 名）。是否采用交给应用侧 _pick_diverse 决定。
+    """
+    seen, kept = set(), []
+    for d in docs or []:
+        key = _doc_key(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(d)
+    return kept, len(docs or []) - len(kept)
 
 
 def plan_slots(query):
@@ -431,8 +586,15 @@ def judge_coverage(query, docs):
         from ktem.reasoning.coverage import EvidenceCoverage, is_junk_slot
 
         slots = plan_slots(query)
-        subjects = [s for s in (slots.get("subject") or [])
-                    if s and not is_junk_slot(s) and len(s) >= 2]
+        raw_subjects = [s for s in (slots.get("subject") or [])
+                        if s and not is_junk_slot(s) and len(s) >= 2]
+        subjects = _clean_subjects(raw_subjects)
+        if not subjects:
+            # 主体为空时不能给 full —— 那是「什么都没判」的假绿灯（2026-11-19
+            # 实测「程序员是干什么的」「孩子注意力不集中怎么办」主体=[]、覆盖=full，
+            # 上层据此以为资料齐了）。
+            LOG.warning("覆盖判定 | 主体为空（原始=%s），跳过判定", raw_subjects)
+            return dict(empty, subjects=[])
 
         evidence_map = {}
         for i, d in enumerate(docs or [], start=1):
@@ -473,6 +635,12 @@ def judge_coverage(query, docs):
                     or any(h in text for h in heads)
                     or any(w in text for w in whole)
                 )
+            # 反证闸：自家实体头/整词匹配一条都没命中，就不许判 none 把证据全剔。
+            # 2026-11-19 实测「你能举个例子…赋分规则」核心段排第 3，覆盖却判 none，
+            # 应用侧据此剔光证据 → 模型无依据作答（11-18 那次自造映射的同类病灶）。
+            if verdict.get("status") == "none" and subject_match and not any(subject_match.values()):
+                verdict = dict(verdict, status="skipped")
+                LOG.warning("覆盖判定 | 判 none 但主体匹配全 False（主体=%s），降级 skipped", subjects)
         LOG.info("覆盖判定 | 状态=%s | 主体=%s | 主体命中=%s | 缺失=%s",
                  verdict.get("status"), subjects, subject_match,
                  [m.get("value") for m in (verdict.get("missing") or [])])
@@ -573,6 +741,7 @@ def init_engine():
             init_seconds=round(time.time() - t0, 1),
             mode=MODE_DEFAULT,
             scope={k: len(v) for k, v in sorted(scope.items())},
+            categories=_category_counts(names),
             vector_ok=_canary_probe(PIPE["pipe"], doc_ids),
             fts_ok=_fts_canary_probe(),
         )
@@ -783,16 +952,86 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     return kept, len(docs) - len(kept), per_file
 
 
+def _category_retrieve(query, quotas, pipe, wide, per_doc_cap):
+    """分类召回（R1）：每类一次子集检索，类内限段截额，跨类去重后合并。
+
+    配额来自请求体 category_recall（如 {"C":24,"P":12,"D":12,"I":8}），按请求
+    键序逐类处理；类内每文件 ≤per_doc_cap 段（复用 _cap_per_doc）后截到该类
+    配额，跨类按 chunk_id 去重（类目表按文件名规则互斥，这里是保险）。
+    覆盖判定不在这里做——合并结果走 search() 里与单次检索完全相同的一次判定。
+    返回 (合并候选, 账本)：账本的 raw/dropped_* 与单次检索同名同义
+    （dropped_dup 只含类内去重，跨类去重的极少数并入 dropped_cap），
+    cat/cat_raw 给 stats.category / stats.category_raw 组装。
+    """
+    table = _category_table()
+    merged, seen = [], set()
+    acc = {"raw": 0, "dropped_noise": 0, "dropped_dup": 0, "dropped_cap": 0,
+           "per_file": {}, "cat": {}, "cat_raw": {}}
+    for cat, raw_quota in (quotas or {}).items():
+        try:
+            quota = int(raw_quota)
+        except (TypeError, ValueError):
+            LOG.warning("分类召回 | 类目 %s 配额不是整数，跳过：%r", cat, raw_quota)
+            continue
+        if quota <= 0:
+            continue
+        cat = str(cat)
+        acc["cat"][cat] = 0
+        acc["cat_raw"][cat] = 0
+        ids = table.get(cat) or []
+        if not ids:
+            LOG.warning("分类召回 | 类目 %s 无语料，跳过（检查文件名分类规则）", cat)
+            continue
+        t0 = time.time()
+        pipe.top_k = max(wide, min(quota, 200))
+        docs = pipe.run(text=query, doc_ids=ids) or []
+        n_raw = len(docs)
+        docs, dn = _drop_source_lists(docs, query)
+        docs, dd = _dedup_and_order(docs)
+        capped = _cap_per_doc(docs, per_doc_cap)[:quota]
+        kept = []
+        for d in capped:
+            key = _doc_key(d)
+            if key in seen:
+                continue
+            seen.add(key)
+            kept.append(d)
+            fname = _doc_name(d)
+            acc["per_file"][fname] = acc["per_file"].get(fname, 0) + 1
+        acc["raw"] += n_raw
+        acc["dropped_noise"] += dn
+        acc["dropped_dup"] += dd
+        acc["dropped_cap"] += len(docs) - len(kept)
+        acc["cat"][cat] = len(kept)
+        acc["cat_raw"][cat] = n_raw
+        merged.extend(kept)
+        LOG.info("分类召回 | 类=%s | 配额=%d | 原始=%d 噪音=%d 去重=%d 限流=%d 取样=%d | 耗时=%.2fs",
+                 cat, quota, n_raw, dn, dd, len(docs) - len(kept), len(kept),
+                 time.time() - t0)
+    return merged, acc
+
+
 def search(query, top_k, per_doc_cap=3, skip_coverage=False,
-           retrieve_k=None, quota=True, mode=None, agent=None):
+           retrieve_k=None, quota=True, mode=None, agent=None, core_files=None,
+           category_recall=None):
     doc_ids = PIPE.get("doc_ids") or []
     if not PIPE.get("pipe"):
         raise RuntimeError("索引未就绪")
+    # 分类召回开关：只认非空对象（{"C":24,...}）；非对象/空对象按未携带处理，
+    # 保证不带该参数的请求路径与旧版完全一致（回归底线）。
+    if category_recall is not None and not isinstance(category_recall, dict):
+        LOG.warning("category_recall 不是对象，按未携带处理：%r", category_recall)
+        category_recall = None
+    if isinstance(category_recall, dict) and not category_recall:
+        category_recall = None
     # 范围收敛：给了 agent 就只看该 agent 的语料。声明了却一份都对不上时返回空，
     # 绝不回退全量——回退等于把刚装上的隔离拆掉，还会把「语料没入库/glob 写错」
     # 这条真问题掩盖成一句「没查到资料」。
+    # 分类召回（category_recall）按全库类目表取样，agent 不参与过滤，仅记录日志。
     scope = {"agent": None, "docs": len(doc_ids)}
-    if agent:
+    if category_recall and agent:
+        LOG.info("分类召回 | agent=%s 参数仅记录，不参与过滤（按全库类目表取样）", agent)
+    if agent and not category_recall:
         table = _scope_table()
         ids = (table or {}).get(agent)
         if ids is None:
@@ -806,19 +1045,39 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
     t0_search = time.time()
     total_cap = max(1, min(int(top_k or TOP_K_DEFAULT), 30))
     wide = max(total_cap, min(int(retrieve_k or RETRIEVE_K_DEFAULT), 200))
+    cat_acc = None
     with LOCK:
-        if doc_ids:
-            pipe.top_k = wide
-            docs = pipe.run(text=query, doc_ids=doc_ids)
+        if category_recall:
+            # 分类召回（R1）：各类子集检索的配额/限段/类内去重在 _category_retrieve
+            # 完成，合并结果走下面与单次检索完全相同的覆盖判定与出参组装。
+            docs, cat_acc = _category_retrieve(
+                query, category_recall, pipe, wide, per_doc_cap)
+            raw_n = cat_acc["raw"]
+            dropped_noise = cat_acc["dropped_noise"]
+            dropped_dup = cat_acc["dropped_dup"]
+            dropped_cap = cat_acc["dropped_cap"]
+            per_file = cat_acc["per_file"]
         else:
-            docs = []
-        raw_n = len(docs or [])
-        docs, dropped_noise = _drop_source_lists(docs, query)
-        if quota:
-            docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
-        else:
-            docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
-            dropped_cap, per_file = raw_n - len(docs), {}
+            if doc_ids:
+                pipe.top_k = wide
+                docs = pipe.run(text=query, doc_ids=doc_ids)
+            else:
+                docs = []
+            raw_n = len(docs or [])
+            docs, dropped_noise = _drop_source_lists(docs, query)
+            docs, dropped_dup = _dedup_and_order(docs)
+            if quota:
+                docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
+            else:
+                docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
+                dropped_cap, per_file = raw_n - len(docs), {}
+        core_added = []
+        if core_files:
+            # 分类召回的池子由各类配额决定（不按 top_k 的 30 上限截）：核心页
+            # 补位以当前池大小为上限，替换末位，而不是把 56 条池子砍回 30。
+            docs, core_added = _ensure_core(
+                query, docs, core_files,
+                len(docs) if cat_acc is not None else total_cap, pipe)
         if skip_coverage:
             coverage = {"status": "skipped"}
         elif docs:
@@ -826,10 +1085,10 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         else:
             coverage = {"status": "none", "subjects": [], "attributes": [],
                         "missing": [], "usable_scope": [], "subject_match": {}}
-        LOG.info("检索 | query=%s | 模式=%s | 范围=%s/%d 份 | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d 噪音=%d | 耗时=%.2fs",
+        LOG.info("检索 | query=%s | 模式=%s | 范围=%s/%d 份 | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d 噪音=%d 去重=%d | 耗时=%.2fs",
                  q_safe(query), str(mode or MODE_DEFAULT).lower(), scope["agent"] or "-", scope["docs"],
                  raw_n, len(docs or []),
-                 len(per_file or {}), coverage.get("status"), dropped_cap, dropped_noise,
+                 len(per_file or {}), coverage.get("status"), dropped_cap, dropped_noise, dropped_dup,
                  time.time() - t0_search)
         items = []
         for idx, d in enumerate(docs or [], start=1):
@@ -853,31 +1112,33 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             else:
                 org = doc_no = publish_date = credibility = ""
                 links = []
-            items.append(
-                {
-                    "title": title[:90],
-                    "content": text[:1200],
-                    "source": source,
-                    "year": guess_year(name, text),
-                    "publish_date": publish_date,
-                    "org": org,
-                    "doc_no": doc_no,
-                    "credibility": credibility,
-                    "links": links,
-                    "score": float(getattr(d, "score", 0) or 0),
-                    # 融合分与来源：应用侧 _pick_diverse 靠它区分「向量命中」
-                    # 与「只有关键词命中」，不再按原始分一刀切（分析文档 F5）
-                    "rrf_score": (md.get("rrf_score")
-                                  if isinstance(md.get("rrf_score"), (int, float)) else None),
-                    "retrieval_source": str(md.get("retrieval_source") or ""),
-                    "subject_match": coverage.get("subject_match", {}).get(str(idx)),
-                    "chunk_id": md.get("id") or md.get("doc_id") or "",
-                    "file_name": name,
-                    "section_title": section_title(text),
-                    "section_path": str(md.get("section_path") or ""),
-                    "is_section": _is_section(d),
-                }
-            )
+            item = {
+                "title": title[:90],
+                "content": text[:1200],
+                "source": source,
+                "year": guess_year(name, text),
+                "publish_date": publish_date,
+                "org": org,
+                "doc_no": doc_no,
+                "credibility": credibility,
+                "links": links,
+                "score": float(getattr(d, "score", 0) or 0),
+                # 融合分与来源：应用侧 _pick_diverse 靠它区分「向量命中」
+                # 与「只有关键词命中」，不再按原始分一刀切（分析文档 F5）
+                "rrf_score": (md.get("rrf_score")
+                              if isinstance(md.get("rrf_score"), (int, float)) else None),
+                "retrieval_source": str(md.get("retrieval_source") or ""),
+                "subject_match": coverage.get("subject_match", {}).get(str(idx)),
+                "chunk_id": md.get("id") or md.get("doc_id") or "",
+                "file_name": name,
+                "section_title": section_title(text),
+                "section_path": str(md.get("section_path") or ""),
+                "is_section": _is_section(d),
+            }
+            # category 只在分类召回路径携带：不带 category_recall 的响应与旧版逐字节一致
+            if cat_acc is not None:
+                item["category"] = doc_category(name)
+            items.append(item)
         # 向量检索故障是静默的：索引重建中断时文档库有 chunk 而向量库还是旧的，
         # hybrid/vector 模式会只剩字面匹配段（无 retrieval_source 且分数全 ≤0）。
         # 这些段的相关性没有语义保证，照常返回的话生成侧会拿数学段答语文题
@@ -914,9 +1175,16 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         # raw = quota + dropped_cap + dropped_noise（噪音在配额前就剔除了）
         stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
                  "dropped_cap": dropped_cap, "dropped_noise": dropped_noise,
+                 "dropped_dup": dropped_dup, "core_added": core_added,
                  "per_file": per_file, "fts_kept": fts_kept,
                  "retrieve_k": wide, "quota_on": bool(quota),
                  "mode": mode_used, "degraded": degraded, "scope": scope}
+        if cat_acc is not None:
+            # 分类召回账本：category=各类实际取样数，category_recall=请求配额
+            # （取样构成），category_raw=各类宽召回原始数（诊断用）
+            stats["category"] = cat_acc["cat"]
+            stats["category_recall"] = dict(category_recall)
+            stats["category_raw"] = cat_acc["cat_raw"]
         return items, coverage, stats
 
 
@@ -965,6 +1233,9 @@ class Handler(BaseHTTPRequestHandler):
                 quota=body.get("quota", True) is not False,
                 mode=body.get("mode"),
                 agent=(body.get("agent") or "").strip() or None,
+                core_files=body.get("core_files") or None,
+                # 空对象/非对象都按未携带处理（search 内统一归一）
+                category_recall=body.get("category_recall") or None,
             )
         except Exception as exc:
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
