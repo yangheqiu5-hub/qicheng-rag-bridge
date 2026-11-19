@@ -3,6 +3,7 @@ chcp 936 >nul
 cd /d "%~dp0"
 set PYTHONUTF8=1
 set PYTHONIOENCODING=gbk
+set "THEFLOW_TEMP_PATH=%~dp0ktem_app_data\theflow-temp"
 set "QC_LOG_DIR=%~dp0..\..\这个文件夹里面尝试复刻e生涯，然后改成我们自己的东西\logs"
 echo ============================================
 echo   kotaemon 检索桥接服务
