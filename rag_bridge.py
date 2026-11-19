@@ -952,21 +952,30 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     return kept, len(docs) - len(kept), per_file
 
 
-def _category_retrieve(query, quotas, pipe, wide, per_doc_cap):
-    """分类召回（R1）：每类一次子集检索，类内限段截额，跨类去重后合并。
+def _category_retrieve(query, quotas, wide, per_doc_cap, mode=None):
+    """分类召回（R1）：每类一次子集检索（并行），类内限段截额，跨类去重后合并。
 
-    配额来自请求体 category_recall（如 {"C":24,"P":12,"D":12,"I":8}），按请求
-    键序逐类处理；类内每文件 ≤per_doc_cap 段（复用 _cap_per_doc）后截到该类
-    配额，跨类按 chunk_id 去重（类目表按文件名规则互斥，这里是保险）。
+    配额来自请求体 category_recall（如 {"C":24,"P":12,"D":12,"I":8}）。类内
+    每文件 ≤per_doc_cap 段（复用 _cap_per_doc）后截到该类配额，跨类按 chunk_id
+    去重（类目表按文件名规则互斥，这里是保险）。
+    2026-11-19 首字优化（v9 §15 风险表预案）：四次子集检索改并行——每类一个
+    独立管线实例（_build_pipe，避免共享实例的 top_k 属性竞争；嵌入底层
+    onnxruntime / lancedb / chroma 均为并发安全读，theflow context 锁为短
+    临界区排队）。语义与串行版完全一致：类内后处理各线程独立，跨类去重按
+    请求键序在主线程合并（确定性保持）；某类检索异常照旧向 search() 传播
+    （与串行版一致，不吞不改）。
     覆盖判定不在这里做——合并结果走 search() 里与单次检索完全相同的一次判定。
     返回 (合并候选, 账本)：账本的 raw/dropped_* 与单次检索同名同义
     （dropped_dup 只含类内去重，跨类去重的极少数并入 dropped_cap），
     cat/cat_raw 给 stats.category / stats.category_raw 组装。
     """
+    from concurrent.futures import ThreadPoolExecutor
+
+    m = str(mode or MODE_DEFAULT).lower()
+    if m not in MODE_CHOICES:
+        m = MODE_DEFAULT
     table = _category_table()
-    merged, seen = [], set()
-    acc = {"raw": 0, "dropped_noise": 0, "dropped_dup": 0, "dropped_cap": 0,
-           "per_file": {}, "cat": {}, "cat_raw": {}}
+    items = []  # (类, 配额, doc_ids)：保持请求键序（合并顺序的确定性靠它）
     for cat, raw_quota in (quotas or {}).items():
         try:
             quota = int(raw_quota)
@@ -975,22 +984,38 @@ def _category_retrieve(query, quotas, pipe, wide, per_doc_cap):
             continue
         if quota <= 0:
             continue
-        cat = str(cat)
-        acc["cat"][cat] = 0
-        acc["cat_raw"][cat] = 0
-        ids = table.get(cat) or []
+        items.append((str(cat), quota, table.get(str(cat)) or []))
+
+    def run_one(task):
+        """单类任务：独立管线实例检索 + 类内后处理；跨类去重留给主线程。"""
+        cat, quota, ids = task
         if not ids:
-            LOG.warning("分类召回 | 类目 %s 无语料，跳过（检查文件名分类规则）", cat)
-            continue
+            return cat, quota, 0, 0, 0, 0, [], 0.0
         t0 = time.time()
-        pipe.top_k = max(wide, min(quota, 200))
-        docs = pipe.run(text=query, doc_ids=ids) or []
+        cpipe = _build_pipe(m)
+        cpipe.top_k = max(wide, min(quota, 200))
+        docs = cpipe.run(text=query, doc_ids=ids) or []
         n_raw = len(docs)
         docs, dn = _drop_source_lists(docs, query)
         docs, dd = _dedup_and_order(docs)
-        capped = _cap_per_doc(docs, per_doc_cap)[:quota]
+        n_pre = len(docs)  # 去重后段数（串行版限流账本口径：限段/截额/跨类丢的都计入 dropped_cap）
+        docs = _cap_per_doc(docs, per_doc_cap)[:quota]
+        return cat, quota, n_raw, dn, dd, n_pre, docs, time.time() - t0
+
+    t_all = time.time()
+    if len(items) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(items), 4)) as ex:
+            results = list(ex.map(run_one, items))
+    else:
+        results = [run_one(x) for x in items]
+
+    merged, seen = [], set()
+    acc = {"raw": 0, "dropped_noise": 0, "dropped_dup": 0, "dropped_cap": 0,
+           "per_file": {}, "cat": {}, "cat_raw": {}}
+    serial_cost = 0.0
+    for cat, quota, n_raw, dn, dd, n_pre, docs, cost in results:
         kept = []
-        for d in capped:
+        for d in docs:
             key = _doc_key(d)
             if key in seen:
                 continue
@@ -998,16 +1023,20 @@ def _category_retrieve(query, quotas, pipe, wide, per_doc_cap):
             kept.append(d)
             fname = _doc_name(d)
             acc["per_file"][fname] = acc["per_file"].get(fname, 0) + 1
+        acc["cat"][cat] = len(kept)
+        acc["cat_raw"][cat] = n_raw
         acc["raw"] += n_raw
         acc["dropped_noise"] += dn
         acc["dropped_dup"] += dd
-        acc["dropped_cap"] += len(docs) - len(kept)
-        acc["cat"][cat] = len(kept)
-        acc["cat_raw"][cat] = n_raw
+        acc["dropped_cap"] += n_pre - len(kept)
         merged.extend(kept)
+        serial_cost += cost
+        if n_raw == 0:
+            LOG.warning("分类召回 | 类=%s | 无语料或检索为空（检查文件名分类规则）", cat)
         LOG.info("分类召回 | 类=%s | 配额=%d | 原始=%d 噪音=%d 去重=%d 限流=%d 取样=%d | 耗时=%.2fs",
-                 cat, quota, n_raw, dn, dd, len(docs) - len(kept), len(kept),
-                 time.time() - t0)
+                 cat, quota, n_raw, dn, dd, len(docs) - len(kept), len(kept), cost)
+    LOG.info("分类召回 | %d 类并行 | 合并=%d 段 | 总耗时=%.2fs（各类耗时合计=%.2fs，并行省的部分）",
+             len(results), len(merged), time.time() - t_all, serial_cost)
     return merged, acc
 
 
@@ -1051,7 +1080,7 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             # 分类召回（R1）：各类子集检索的配额/限段/类内去重在 _category_retrieve
             # 完成，合并结果走下面与单次检索完全相同的覆盖判定与出参组装。
             docs, cat_acc = _category_retrieve(
-                query, category_recall, pipe, wide, per_doc_cap)
+                query, category_recall, wide, per_doc_cap, mode=mode)
             raw_n = cat_acc["raw"]
             dropped_noise = cat_acc["dropped_noise"]
             dropped_dup = cat_acc["dropped_dup"]
