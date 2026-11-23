@@ -11,6 +11,10 @@ kotaemon -> 启程 检索桥接服务
                               -> {ok, items:[{title, content, source, year, ...}]}
 
     agent 决定检索范围（见 kb_scope.json）；不传就是全量，用于自检与 A/B。
+    files（如 ["04-029_1.1北京的制度定性.md", ...]）= 文件级检索（F2）：只在这些
+    文件里召回（仍与 agent 范围取交集），上限 60 份；与 category_recall 互斥
+    （带 files 时分类召回按未携带处理），且不回退全量——0 份命中直接返回空，
+    由应用侧显式回退（E-11）。账本见 stats.files{requested,matched,unknown}。
     category_recall（如 {"C":24,"P":12,"D":12,"I":8}）= 分类召回（R1）：按类各跑
     一次子集检索、类内每文件限段、各类截各自配额、跨类去重后合并，合并后单次
     覆盖判定；携带该参数时忽略 agent 范围（agent 只记日志，由应用侧保证
@@ -721,6 +725,9 @@ def init_engine():
             "config": idx.config,
             "doc_ids": doc_ids,
             "names": names,
+            # 文件名 -> doc_id（文件级检索用，F1/F2）：names 是 doc_id -> 文件名，
+            # 请求体只带文件名，这里反查一次，避免每次请求扫 names
+            "name2id": {os.path.basename(n): str(i) for i, n in names.items() if n},
             "res": {
                 "Source": idx._resources["Source"],
                 "Index": idx._resources["Index"],
@@ -744,6 +751,8 @@ def init_engine():
             categories=_category_counts(names),
             vector_ok=_canary_probe(PIPE["pipe"], doc_ids),
             fts_ok=_fts_canary_probe(),
+            # 文件级过滤（F2）已上线：/health 直接可见，免得靠翻代码判断桥接版本
+            files_filter=True,
         )
         LOG.info("就绪，用时 %.1fs，模式=%s，向量=%s，全文=%s，监听 http://127.0.0.1:%d/ | 日志目录=%s",
                  time.time() - t0, MODE_DEFAULT,
@@ -952,6 +961,43 @@ def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     return kept, len(docs) - len(kept), per_file
 
 
+def _quota_docs_files(docs, per_doc_cap=3, total_cap=30):
+    """文件级检索的配额：每个短名单文件保底 1 段，再按原顺序补到 per_doc_cap。
+
+    为什么不能直接用 _quota_docs：hybrid 模式下它走「RRF 顺序 + 每文件上限」，
+    没有任何文件保底——20 份文件的池子里，一两个高分文件就能把 30 段预算占满，
+    其余文件一段都进不来（2026-11-20 实测：注意力题、赋分题的期望文件在短名单里，
+    取段阶段仍被挤掉）。这里只做两件事：先每文件取 1 段（按各文件最高分的顺序），
+    再按原顺序补到 per_doc_cap，总数到 total_cap 即停。分数只在「谁先拿到保底」上
+    起作用，不再设分数门槛——文件集合已经是应用侧选过的，不应在这里二次严筛。
+    """
+    docs = list(docs or [])
+    if not docs:
+        return [], 0, {}
+    cap = max(1, int(total_cap or len(docs)))
+    per_cap = max(1, int(per_doc_cap or 1))
+    best = {}
+    for i, d in enumerate(docs):
+        name = _doc_name(d)
+        sc = float(getattr(d, "score", 0) or 0)
+        if name not in best or sc > best[name][0]:
+            best[name] = (sc, i)
+    chosen, per_file = set(), {}
+    for _sc, i in sorted(best.values(), key=lambda x: (-x[0], x[1]))[:cap]:
+        chosen.add(i)
+        per_file[_doc_name(docs[i])] = 1
+    for i, d in enumerate(docs):
+        if i in chosen or len(chosen) >= cap:
+            continue
+        name = _doc_name(d)
+        if per_file.get(name, 0) >= per_cap:
+            continue
+        chosen.add(i)
+        per_file[name] = per_file.get(name, 0) + 1
+    kept = [d for i, d in enumerate(docs) if i in chosen]
+    return kept, len(docs) - len(kept), per_file
+
+
 def _category_retrieve(query, quotas, wide, per_doc_cap, mode=None):
     """分类召回（R1）：每类一次子集检索（并行），类内限段截额，跨类去重后合并。
 
@@ -1040,9 +1086,29 @@ def _category_retrieve(query, quotas, wide, per_doc_cap, mode=None):
     return merged, acc
 
 
+def _norm_file_names(files):
+    """请求体 files -> 去空、取 basename、去重、限 60 个。
+
+    应用侧可能传相对路径/Windows 路径，桥接只认索引里的文件名（Source.name 无
+    目录）。非 list/tuple 一律当未携带（[]），保证不带该参数的旧请求零变化。
+    """
+    if not isinstance(files, (list, tuple)):
+        return []
+    out, seen = [], set()
+    for x in files:
+        n = str(x or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+        if not n or n in seen:
+            continue
+        seen.add(n)
+        out.append(n)
+        if len(out) >= 60:
+            break
+    return out
+
+
 def search(query, top_k, per_doc_cap=3, skip_coverage=False,
            retrieve_k=None, quota=True, mode=None, agent=None, core_files=None,
-           category_recall=None):
+           category_recall=None, files=None):
     doc_ids = PIPE.get("doc_ids") or []
     if not PIPE.get("pipe"):
         raise RuntimeError("索引未就绪")
@@ -1053,6 +1119,12 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         category_recall = None
     if isinstance(category_recall, dict) and not category_recall:
         category_recall = None
+    # 文件级检索（F2）：请求带了文件集合就只在这些文件里召回。与分类召回互斥
+    # （分类召回按全库类目取样，语义上就是「不限文件」），谁带 files 谁说了算。
+    files = _norm_file_names(files)
+    if files:
+        category_recall = None
+        LOG.info("文件过滤 | 请求=%d 份", len(files))
     # 范围收敛：给了 agent 就只看该 agent 的语料。声明了却一份都对不上时返回空，
     # 绝不回退全量——回退等于把刚装上的隔离拆掉，还会把「语料没入库/glob 写错」
     # 这条真问题掩盖成一句「没查到资料」。
@@ -1070,6 +1142,31 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             scope = {"agent": agent, "docs": len(ids)}
             if not ids:
                 LOG.error("范围映射命中 0 份 | agent=%s —— 语料未入库或 glob 写错，本次按无资料返回", agent)
+    if files:
+        # 文件集合收窄：文件名 -> doc_id；仍与 agent 范围取交集（agent 隔离不拆）。
+        # 一份都没对上就返回空，不回退全量——回退会让「短名单文件不在索引」这个
+        # 真问题伪装成「检索没查到资料」；回退由应用侧显式决定（E-11）。
+        name2id = PIPE.get("name2id") or {}
+        unknown = [f for f in files if f not in name2id]
+        matched = [name2id[f] for f in files if f in name2id]
+        if agent:
+            table = _scope_table()
+            if table is not None and agent in table:
+                allowed = set(table[agent])
+                matched = [i for i in matched if i in allowed]
+            else:
+                LOG.warning("文件过滤 | 范围映射没有 agent=%s，按文件集合检索", agent)
+        if not matched:
+            LOG.error("文件过滤 | 0 份命中，未知=%s", unknown)
+            return [], {"status": "none", "subjects": [], "attributes": [],
+                        "missing": [], "usable_scope": [], "subject_match": {}}, {
+                "files": {"requested": len(files), "matched": 0, "unknown": unknown}}
+        doc_ids = matched
+        scope = {"agent": agent, "docs": len(matched), "files": len(files)}
+        # 应用侧已把核心页并入 files：这里再补核心页会污染文件级指标
+        core_files = None
+        LOG.info("文件过滤 | 命中=%d/%d | agent=%s | 未知=%s",
+                 len(matched), len(files), agent or "-", unknown)
     pipe = _get_pipe(mode)
     t0_search = time.time()
     total_cap = max(1, min(int(top_k or TOP_K_DEFAULT), 30))
@@ -1096,7 +1193,13 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             docs, dropped_noise = _drop_source_lists(docs, query)
             docs, dropped_dup = _dedup_and_order(docs)
             if quota:
-                docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
+                if files:
+                    # 文件模式：短名单已收窄过范围，这里按「每文件保底 1 段」分配
+                    # 段预算，避免高分文件把 30 段占满、其余文件一段都进不来
+                    docs, dropped_cap, per_file = _quota_docs_files(
+                        docs, per_doc_cap, total_cap)
+                else:
+                    docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
             else:
                 docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
                 dropped_cap, per_file = raw_n - len(docs), {}
@@ -1208,6 +1311,11 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                  "per_file": per_file, "fts_kept": fts_kept,
                  "retrieve_k": wide, "quota_on": bool(quota),
                  "mode": mode_used, "degraded": degraded, "scope": scope}
+        if files:
+            # 文件过滤账本（F2）：requested=请求份数，matched=索引命中份数，
+            # unknown=索引里没有的文件名（应用侧据此判断短名单是否与库漂移）
+            stats["files"] = {"requested": len(files), "matched": len(matched),
+                              "unknown": unknown}
         if cat_acc is not None:
             # 分类召回账本：category=各类实际取样数，category_recall=请求配额
             # （取样构成），category_raw=各类宽召回原始数（诊断用）
@@ -1265,6 +1373,7 @@ class Handler(BaseHTTPRequestHandler):
                 core_files=body.get("core_files") or None,
                 # 空对象/非对象都按未携带处理（search 内统一归一）
                 category_recall=body.get("category_recall") or None,
+                files=body.get("files") or None,
             )
         except Exception as exc:
             return self._json({"ok": False, "error": "%s: %s" % (type(exc).__name__, exc), "items": []}, 500)
