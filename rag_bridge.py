@@ -1212,6 +1212,13 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                 len(docs) if cat_acc is not None else total_cap, pipe)
         if skip_coverage:
             coverage = {"status": "skipped"}
+        elif files:
+            # 文件模式（2026-11-23 20 题评测修正）：范围已由文件级两段式收敛，
+            # 旧覆盖判定（问题主体 × 段文词面匹配）在这条链路上只剩误导——
+            # 「合格考只要及格」被误判 none，负面标注把段级挑证带成「资料不足」
+            # 挑空（Q3/Q5 实测：14 份文件下发、桥接池 20 段、最终 0 段）。
+            # 文件模式的覆盖语义交给应用侧挑证（挑空=无资料），这里出 skipped。
+            coverage = {"status": "skipped", "note": "files-scope"}
         elif docs:
             coverage = judge_coverage(query, docs)
         else:
