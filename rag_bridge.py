@@ -198,6 +198,18 @@ def section_title(text):
     return m.group(1).strip() if m else clean_title(text)
 
 
+def _chunk_types(raw):
+    """chunk_types 还原成列表：库内存的是逗号分隔串（旧索引可能没有该键）。
+
+    兼容三种形态：None → 空；list → 原样；str → split(",") 滤空项。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [t for t in raw.split(",") if t]
+    return list(raw)
+
+
 # 选科 kb 溯源映射：file_name -> (src_list, credibility, basis)。
 # 背景：build_ingest_corpus.py 烤进正文的"> 来源/可信度"标注行会在 kotaemon
 # 入库的 chunk 切分阶段被剥掉，但 file_name 元数据完整穿过整条管线——
@@ -1270,6 +1282,10 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                 "subject_match": coverage.get("subject_match", {}).get(str(idx)),
                 "chunk_id": md.get("id") or md.get("doc_id") or "",
                 "file_name": name,
+                # chunk 级类型标签（chunk-types 计划 M2）：入库时由 contextual.py 写入，
+                # 存的是逗号分隔串（llama_index metadata 不收 list），这里还原成列表。
+                # 应用侧据此判断「本题需要的类型是否已在证据里」；旧索引没有该键时为空表。
+                "chunk_types": _chunk_types(md.get("chunk_types")),
                 "section_title": section_title(text),
                 "section_path": str(md.get("section_path") or ""),
                 "is_section": _is_section(d),
