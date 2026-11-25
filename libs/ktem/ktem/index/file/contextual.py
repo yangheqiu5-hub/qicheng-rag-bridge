@@ -495,6 +495,36 @@ class ContextualChunker(BaseComponent):
                 chunk.metadata["section_path"] = path
 
             body = chunk.text or ""
+            # chunk 级类型标签（chunk-types 计划 M1）：纯规则、多值、入库零额外耗时。
+            # 只用正文判定，不能把下面拼的【章节】/【上下文】卡片头算进去，
+            # 否则每块都会因为卡片里出现政策词而被判成「依据」。
+            # 注意：upload_kotaemon.py 的 sys.path 把本仓 libs 排在 editable 映射前面，
+            # 入库进程实际用本文件——与 D:\项目\问答机器人 那份必须同步维护（见 AGENTS.md）。
+            types = []
+            table_rows = sum(1 for line in body.splitlines()
+                             if line.strip().startswith("|"))
+            digit_ratio = sum(c.isdigit() for c in body) / max(1, len(body))
+            if table_rows >= 3 or digit_ratio >= 0.12:
+                types.append("数据")
+            if re.search(
+                r"是指|指的是|定义为|含义是|即所谓|全称为"
+                # 中文定性句式（M1 实测旧 cue 在解读型语料只有 10 个命中）：
+                # 「"选科"是新高考综合改革中的核心环节」/「北京市实行 3+3 模式」
+                r'|["\u201c「『][^"\u201d」』]{1,12}["\u201d」』]是'
+                r"|，指(?![导定挥标向望社示])"
+                r"|实行[^。]{0,10}模式",
+                body,
+            ):
+                types.append("定义")
+            if re.search(r"[〔\[（(]\s*20\d{2}\s*[〕\]）)]\s*\d+\s*号|第\s*\d+\s*号", body) or (
+                re.search(r"教育部|国务院|北京市教育委员会|北京教育考试院|市教委", body[:200])
+                and re.search(r"通知|办法|规定|意见|纲要|指引|实施方案|细则", body[:200])
+            ):
+                types.append("依据")
+            # llama_index 节点 metadata 只收 str/int/float/None，list 会在建节点时
+            # 抛 ValueError——所以存逗号分隔串（四个标签值都不含逗号），
+            # 桥接侧 rag_bridge.py 读回时 split(",") 还原成列表。
+            chunk.metadata["chunk_types"] = ",".join(types) or "其他"
             if sections:
                 header = f"【章节】{title}"
                 if section_card:

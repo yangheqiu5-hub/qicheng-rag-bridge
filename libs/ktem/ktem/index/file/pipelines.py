@@ -648,6 +648,15 @@ class IndexPipeline(BaseComponent):
             sec_id = sha256(
                 f"{file_id}|{start}|{end}".encode("utf-8")
             ).hexdigest()
+            # 整节原文 = 节内各 chunk 的拼接，类型取并集（chunk-types 计划 M1b）。
+            # 不带「其他」——只要节内出现过任一实质类型就标它；全空才落「其他」。
+            # 注意顺序固定，保证同一节多次入库结果一致。
+            sec_types = []
+            for _t in ("数据", "定义", "依据"):
+                if any(_t in str((ch.metadata or {}).get("chunk_types") or "")
+                       for ch in group):
+                    sec_types.append(_t)
+            sec_types = ",".join(sec_types) or "其他"
             section_docs.append(
                 Document(
                     text=body,
@@ -664,6 +673,7 @@ class IndexPipeline(BaseComponent):
                         "section_end": end,
                         "expandable": is_expandable,
                         "chunk_count": len(group),
+                        "chunk_types": sec_types,
                     },
                 )
             )
