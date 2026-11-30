@@ -69,6 +69,14 @@ os.environ.setdefault(
 )
 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
+# 库隔离锚点（2026-11-30）：ktem import 链上的模块（ktem/main.py 等）会先于本工程的
+# flowsettings 调 decouple 的 config()，把进程级配置仓库锁到别家 .env（问答机器人/
+# kotaemon/.env 的 KH_VECTORSTORE_PROJECT 会把本进程的向量库静默指到
+# D:\ktem_vectorstore\edu-qarobot，检索恒 0 条——11-26~11-30 全站检索瘫的真因，
+# 诊断见启程主仓 .scratch/retrieval-route-intent/）。os.environ 永远优先于任何 .env，
+# 在 import ktem 之前设锚即免疫；外部仍可用环境变量覆盖。
+os.environ.setdefault("KH_VECTORSTORE_PROJECT", "qicheng")
+
 # 章节路由：flowsettings 在 import 时读环境变量，这里先占位，避免改 .env。
 # 实测默认关：补进来的是整节文档（score=0），「高中语文」那题被塞进「初中阶段」
 # 整节并占掉最终 6 段里的一个位置。RAG_SECTION_ROUTE=1 可重新打开做 A/B。
