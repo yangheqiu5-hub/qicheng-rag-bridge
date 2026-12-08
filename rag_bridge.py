@@ -276,6 +276,32 @@ def kb_source_meta(file_name):
     return _KB_MAP.get(file_name or "")
 
 
+def _src_priority(src):
+    """来源排序权重：国家级在前，地方在后；同档按官网域名再分（ADR-0070）。
+
+    判定只看发文机关与文号前缀，不做地名枚举：
+      - 国务院 / 教育部 / 中央 / 国家 等字样，或文号以「国发/国办发/教学/教基」开头 → 0
+      - 地方机关（含「北京教育考试院」「XX省教育厅」等）→ 2
+      - 认不出 → 1（放中间，不因为认不出就被压到最后）
+    同档内：带 .gov.cn 部委域名（moe.gov.cn / www.gov.cn）的优先于 .cn 地方站。
+    """
+    issuer = str((src or {}).get("issuer") or "")
+    no = str((src or {}).get("doc_no") or "")
+    url = str((src or {}).get("url") or "").lower()
+    national_words = ("国务院", "教育部", "中央", "国家", "中华人民共和国")
+    national_nos = ("国发", "国办发", "教学", "教基", "教考", "教厅")
+    local_words = ("考试院", "教育厅", "教育局", "委员会", "省", "市", "区", "县")
+
+    if any(w in issuer for w in national_words) or any(no.startswith(p) for p in national_nos):
+        tier = 0
+    elif any(w in issuer for w in local_words):
+        tier = 2
+    else:
+        tier = 1
+    gov = 0 if ("gov.cn" in url or "moe.gov.cn" in url) else 1
+    return (tier, gov)
+
+
 def fmt_kb_meta(meta):
     """把一条 chunk 的溯源信息压成 (org, doc_no, publish_date, credibility, links)。
 
@@ -288,6 +314,15 @@ def fmt_kb_meta(meta):
     basis = meta.get("basis") or "doc"
     cred = meta.get("credibility") or ""
     label = "%s（%s）" % (cred, _BASIS_DESC.get(basis, basis)) if cred else ""
+
+    # 【国家级优先排序】入库清单的 src_ids 顺序按「引用密度」排，地方文件常排在全国性
+    # 文件前面（如 02-012 模式总览：S-04 北京市招生规定、S-07 北京市报名通知、
+    # S-34 国发〔2014〕35号、S-35 教育部教学〔2026〕3号）。下游 links 只取前几条、
+    # primary（org/date）只取第一条 —— 于是「适用范围：全国通用」的资料挂上了北京出处，
+    # 问广东/河北时这些链接被省份过滤（ADR-0061），家长只能看到教育部那一条
+    # （2026-12-08 实测「为什么只有教育部的」）。按发文机关重排：国务院/教育部/部委
+    # 在前，地方机关在后；稳定排序，同类保持原相对顺序。
+    srcs = sorted(srcs, key=_src_priority)
 
     nos = [s.get("doc_no") for s in srcs if s.get("doc_no")]
     doc_no = "；".join(nos[:3])
@@ -878,6 +913,84 @@ def _drop_source_lists(docs, query):
     return kept, len(docs) - len(kept)
 
 
+# 「纯目录」段：整讲所有小标题列一遍，关键词全覆盖，向量分虚高却没有实质内容
+# （2026-12-08 实测：问「选科六步分析法怎么做」，第 9 讲的目录块 96 字、0.679 排第 1，
+# 把真正讲方法的「第二节 八因素逐项判断标准」挤到后面）。只丢「纯目录」——首行恰好是
+# 目录且正文八成以上是列表行；正文里顺带提到「目录」二字的正常段不动。问的本身就是
+# 提纲/目录时保留，否则答不了「这讲有哪些小节」。
+_TOC_HEAD_RE = re.compile(r"^(?:目\s*录|本讲目录|章节目录|本节目录|本讲提纲)$")
+_TOC_ASK_RE = re.compile(r"目录|提纲|大纲")
+_TOC_LINE_RE = re.compile(
+    r"^(?:[-*+•·]|\d+[.、)）]|[一二三四五六七八九十]+[、.）)]"
+    r"|第[一二三四五六七八九十百]+[节讲章])")
+
+
+def _is_toc_chunk(text):
+    """判断一段正文是不是「纯目录」。
+
+    入库后正文有两种信封：普通 chunk 直接以正文开头（"## 目录\n- 第一节 …"），
+    带章节卡的是 "【章节】目录\n【正文】…"。所以先剥信封，再看：
+    章节标题（或首个标题行）恰为目录 + 至少 3 条「第N节」列表 + 真正的散文不足 200 字。
+
+    为什么不按「列表行占比」一刀切：目录小节太短时会和后面的正文挤进同一个 chunk
+    （第12/15讲实测：目录列表后面直接接「## 第一节 …」全文），那种段确实带着正文，
+    删掉会丢内容，只该在正文几乎为空时才丢。
+    """
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    if not lines:
+        return False
+    sec, body = "", []
+    for l in lines:
+        m = re.match(r"^【章节】(.+)$", l)
+        if m:
+            sec = m.group(1).strip()
+            continue
+        m = re.match(r"^【正文】(.*)$", l)
+        if m:
+            if m.group(1).strip():
+                body.append(m.group(1).strip())
+            continue
+        body.append(l)
+    if not body:
+        return False
+    # 有的 chunk 前面还压着文件头（"> 路径…/可信度/来源/关键词"）和讲座大标题，
+    # 首个标题行是「第6讲 …」而不是「目录」，所以要扫完全部标题行，
+    # 只要其中任意一个恰好是目录/提纲，就算目录候选段（正文量再另行把关）。
+    heads = [m.group(1).strip() for m in
+             (re.match(r"^#+\s*(.+)$", l) for l in body) if m]
+    if sec:
+        if not _TOC_HEAD_RE.match(sec):
+            return False
+    elif not any(_TOC_HEAD_RE.match(h) for h in heads):
+        return False
+    toc_lines, prose_chars = 0, 0
+    for l in body:
+        if l.startswith(">"):
+            continue                      # 文件头（路径/可信度/来源）不是回答内容
+        if re.match(r"^#+\s*", l):
+            continue                      # 标题行
+        if _TOC_LINE_RE.match(l):
+            toc_lines += 1
+            continue
+        prose_chars += len(l)
+    # 两类都丢：真目录（3 条以上小节 + 没有正文），以及「空目录」——
+    # 实测第5/6/8/13/14讲的这一段只有文件头（> 路径/可信度/来源/关键词）和讲座大标题，
+    # 连列表行都没有，是纯样板：既不能回答，又把路径/关键词这些高权重词堆进了向量。
+    if prose_chars < 120:
+        return True
+    return toc_lines >= 3 and prose_chars < 200
+
+
+def _drop_toc(docs, query):
+    """剔除纯目录段。返回 (保留, 剔除数)。"""
+    if not docs:
+        return docs, 0
+    if _TOC_ASK_RE.search(query or ""):
+        return docs, 0
+    kept = [d for d in docs if not _is_toc_chunk(getattr(d, "text", "") or "")]
+    return kept, len(docs) - len(kept)
+
+
 def _cap_per_doc(docs, cap):
     """按文件限制段数，避免 top-k 被同一篇口语转录占满。"""
     if not cap or cap <= 0:
@@ -1199,6 +1312,7 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             docs, cat_acc = _category_retrieve(
                 query, category_recall, wide, per_doc_cap, mode=mode)
             raw_n = cat_acc["raw"]
+            docs, dropped_toc = _drop_toc(docs, query)
             dropped_noise = cat_acc["dropped_noise"]
             dropped_dup = cat_acc["dropped_dup"]
             dropped_cap = cat_acc["dropped_cap"]
@@ -1210,6 +1324,7 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             else:
                 docs = []
             raw_n = len(docs or [])
+            docs, dropped_toc = _drop_toc(docs, query)
             docs, dropped_noise = _drop_source_lists(docs, query)
             docs, dropped_dup = _dedup_and_order(docs)
             if quota:
@@ -1244,11 +1359,11 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         else:
             coverage = {"status": "none", "subjects": [], "attributes": [],
                         "missing": [], "usable_scope": [], "subject_match": {}}
-        LOG.info("检索 | query=%s | 模式=%s | 范围=%s/%d 份 | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d 噪音=%d 去重=%d | 耗时=%.2fs",
+        LOG.info("检索 | query=%s | 模式=%s | 范围=%s/%d 份 | 宽召回=%d 配额后=%d（文件=%d）| 覆盖=%s | 丢弃：限流=%d 噪音=%d 去重=%d 目录=%d | 耗时=%.2fs",
                  q_safe(query), str(mode or MODE_DEFAULT).lower(), scope["agent"] or "-", scope["docs"],
                  raw_n, len(docs or []),
                  len(per_file or {}), coverage.get("status"), dropped_cap, dropped_noise, dropped_dup,
-                 time.time() - t0_search)
+                 dropped_toc, time.time() - t0_search)
         items = []
         for idx, d in enumerate(docs or [], start=1):
             text = getattr(d, "text", "") or ""
@@ -1338,7 +1453,8 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
         # raw = quota + dropped_cap + dropped_noise（噪音在配额前就剔除了）
         stats = {"raw": raw_n, "quota": len(items), "files": len(per_file or {}),
                  "dropped_cap": dropped_cap, "dropped_noise": dropped_noise,
-                 "dropped_dup": dropped_dup, "core_added": core_added,
+                 "dropped_dup": dropped_dup, "dropped_toc": dropped_toc,
+                 "core_added": core_added,
                  "per_file": per_file, "fts_kept": fts_kept,
                  "retrieve_k": wide, "quota_on": bool(quota),
                  "mode": mode_used, "degraded": degraded, "scope": scope}
