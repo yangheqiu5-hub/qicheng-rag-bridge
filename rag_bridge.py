@@ -1012,6 +1012,181 @@ def _retrieval_source(d):
     return str(md.get("retrieval_source") or "")
 
 
+_ASK_ROSTER_RE = re.compile(r"(哪些|哪个|什么|那几|有啥).{0,6}(大学|学校|院校|高校)|(大学|学校|院校|高校).{0,4}(能上|有哪些|名单|排名|实力|强)|A\+")
+
+# 名单节标题：学科评估档位与双一流建设学科都列校名
+_ROSTER_HEAD_RE = re.compile(r"^#{0,4}\s*(A\+|A-?\s*高校|双一流建设学科高校)", re.M)
+
+
+def _is_roster_chunk(text):
+    """这一段是不是院校名单段（A+/A/A- 高校 或 双一流建设学科高校）。"""
+    t = str(text or "")
+    if not t:
+        return False
+    # 【章节】信封里的节名优先：入库时 contextual.py 会把段落标题写进去
+    m = re.search(r"【章节】\s*([^\n【]{0,40})", t)
+    if m and _ROSTER_HEAD_RE.match("### " + m.group(1).strip()):
+        return True
+    return bool(_ROSTER_HEAD_RE.search(t))
+
+
+def _prefer_roster(docs, query):
+    """问题问到「哪些学校/大学」时，把院校名单段提前。返回 (docs, 提升数)。
+
+    背景（2026-12-14）：学科优势卡的结构是「前 300 字讲这个专业学什么，
+    500-900 字才是 A+/A/A-/双一流 的高校名单」。向量对「生物学 优势 大学」
+    打分时更偏向「学科说明」那 300 字（词面覆盖率更高），名单段排不进 top_k，
+    家长问「哪些大学能上」反而答不出校名。
+
+    只在问题**明确问院校**时才重排；问「这个专业学什么」时不动排序，否则会
+    把专业介绍挤掉，变成另一种病。名单段保持原相对顺序移到前面。
+    """
+    docs = list(docs or [])
+    q = str(query or "")
+    if not q or not _ASK_ROSTER_RE.search(q):
+        return docs, 0
+    roster, rest = [], []
+    for d in docs:
+        if _is_roster_chunk(getattr(d, "text", "") or ""):
+            roster.append(d)
+        else:
+            rest.append(d)
+    if not roster:
+        return docs, 0
+    # 问句点名档位（「A+」「A-」「双一流」）时，含该档位名单的段排在其它名单段前面，
+    # 组内保持原相对顺序（文件级检索里 A+ 名单段和双一流段常常同时在池里）。
+    wanted = set(_ASK_TIER_RE.findall(q))
+    if wanted:
+        hit_ids = {id(d) for d in roster
+                   if _tier_hit(getattr(d, "text", "") or "", wanted)}
+        roster = ([d for d in roster if id(d) in hit_ids]
+                  + [d for d in roster if id(d) not in hit_ids])
+    return roster + rest, len(roster)
+
+
+def _rescue_roster(docs, raw_docs, per_doc_cap=3, total_cap=30, max_rescue=6):
+    """问院校时把池里的非名单段换成同文件的名单段，返回换了几段。
+
+    为什么需要：学科卡一份文件切成 2-3 块（学科说明 / A+·A·A- 名单 / 双一流名单 /
+    来源），而 `_quota_docs` 第一轮就给**每个文件**保底 1 段——候选文件数 ≥ total_cap
+    时第一轮就把名额用光，第二轮进不去，于是每文件永远只出 1 段（2026-12-14 实测
+    「哪些大学的临床医学是A+」6 个医学子学科各出 1 段「补充：本轮参评规模」，
+    名单段一段都进不来）。
+
+    做法：对已在池里的文件，如果它的名单段在**宽召回**里却没进池，就把该文件
+    在池里的非名单段**原位置换掉**（不新增条目、不撑爆 total_cap、不拖入无关文件）。
+    高分段（前 2 条）不动——那里的「学科说明」是问题主体本身的介绍，要留着。"""
+    if not docs or not raw_docs:
+        return 0
+    have = {_doc_key(d) for d in docs}
+    by_file = {}
+    for d in raw_docs:
+        if _is_roster_chunk(getattr(d, "text", "") or ""):
+            by_file.setdefault(_doc_name(d), []).append(d)
+    if not by_file:
+        return 0
+    out = list(docs)
+    used, swapped = set(), 0
+    # 从尾部往前换，但保住前 2 条（问题主体本身的介绍）。池子只有 2 条时
+    # range(len-1,1,-1) 是空区间，要退成 1，否则名单永远换不进来。
+    start = max(1, len(out) - 1)
+    for i in range(start, 0, -1):
+        if swapped >= max_rescue:
+            break
+        cur = out[i]
+        name = _doc_name(cur)
+        if _is_roster_chunk(getattr(cur, "text", "") or ""):
+            continue
+        cand = [d for d in by_file.get(name, [])
+                if _doc_key(d) not in have and id(d) not in used]
+        if not cand:
+            continue
+        best = max(cand, key=lambda x: float(getattr(x, "score", 0) or 0))
+        out[i] = best
+        have.add(_doc_key(best))
+        used.add(id(best))
+        swapped += 1
+    if swapped:
+        docs[:] = out
+    return swapped
+
+
+_ASK_TIER_RE = re.compile(r"A\+|A-|双一流")
+_TIER_HEAD = {
+    "A+": r"^#{0,4}\s*A\+\s*高校",
+    "A-": r"^#{0,4}\s*A-\s*高校",
+    "双一流": r"^#{0,4}\s*双一流建设学科高校",
+}
+
+
+def _tier_hit(text, wanted):
+    """这一段有没有问句点名的那个档位名单。
+
+    按**节标题**判，不按正文里顺带出现的字样：双一流段尾巴常带着
+    「进入 A 档（含 A+/A/A-）的 N 所高校」那句参评规模说明，按字面判会把
+    双一流段误当成 A+ 名单段。
+    """
+    if not wanted:
+        return False
+    t = str(text or "")
+    head = re.search(r"【章节】\s*([^\n【]{0,40})", t)
+    for w in wanted:
+        pat = _TIER_HEAD.get(w)
+        if not pat:
+            continue
+        if re.search(pat, t, re.M):
+            return True
+        if head and re.match(pat, "### " + head.group(1).strip()):
+            return True
+    return False
+
+
+def _ensure_roster(docs, raw_docs, query="", max_rescue=6):
+    """配额之后：问院校名单时，把池里各文件的非名单段换成同文件的名单段。
+
+    与 `_rescue_roster` 的区别：那个跑在配额**之前**，只补「宽召回里有、配额
+    前被目录/噪音/去重丢掉」的名单段；配额本身仍会按每文件最高分保底，把名单段
+    挤掉（学科卡最高分是「本轮参评规模」那句 A 档说明）。这里在配额**之后**兜底：
+    池里哪个文件在宽召回里有名单段，就把它在池里的非名单段原位置换掉。
+
+    只换内容不动结构：文件集合、条目数、位置都不变，不撑爆 total_cap、不拖入
+    池外文件；已经是名单段的条目不动。返回换了几段。
+
+    问句点名了档位（「A+」「A-」「双一流」）时，同文件里**含该档位名单**的那段
+    优先于分数更高的双一流段——家长问「哪些大学是A+」就该拿到 A+ 那两所，
+    而不是双一流那十一所（2026-12-14 实测：临床医学 A+ 问句原样按分数换进来
+    的是双一流段，A+ 名单仍然答不出）。
+    """
+    if not docs or not raw_docs:
+        return 0
+    wanted = set(_ASK_TIER_RE.findall(str(query or "")))
+    have = {_doc_key(d) for d in docs}
+    by_file = {}
+    for d in raw_docs:
+        if _is_roster_chunk(getattr(d, "text", "") or ""):
+            by_file.setdefault(_doc_name(d), []).append(d)
+    if not by_file:
+        return 0
+    swapped = 0
+    for i, cur in enumerate(list(docs)):
+        if swapped >= max_rescue:
+            break
+        if _is_roster_chunk(getattr(cur, "text", "") or ""):
+            continue
+        cand = [d for d in by_file.get(_doc_name(cur), [])
+                if _doc_key(d) not in have]
+        if not cand:
+            continue
+        best = max(cand, key=lambda x: (
+            _tier_hit(getattr(x, "text", "") or "", wanted),
+            float(getattr(x, "score", 0) or 0)))
+        have.discard(_doc_key(cur))
+        have.add(_doc_key(best))
+        docs[i] = best
+        swapped += 1
+    return swapped
+
+
 def _quota_docs(docs, per_doc_cap=3, total_cap=30, min_score_ratio=0.7):
     """按文件分名额，返回 (保留, 限流丢弃数, 每文件段数)。
 
@@ -1324,9 +1499,17 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             else:
                 docs = []
             raw_n = len(docs or [])
+            raw_docs = list(docs or [])
             docs, dropped_toc = _drop_toc(docs, query)
             docs, dropped_noise = _drop_source_lists(docs, query)
             docs, dropped_dup = _dedup_and_order(docs)
+            # 名单保底（2026-12-14）：A+/A/A-/双一流 名单段只有 200-300 字全是校名，
+            # 与问句的向量相似度天然低，会先被配额分数线抺下去、根本进不了池。
+            # 问院校时从**原始召回**里把名单段补回来（不进分数线），再走配额。
+            if _ASK_ROSTER_RE.search(str(query or "")):
+                added = _rescue_roster(docs, raw_docs, per_doc_cap, total_cap)
+                if added:
+                    LOG.info("名单优先 | 池内非名单段换成同文件名单段 %d 段", added)
             if quota:
                 if files:
                     # 文件模式：短名单已收窄过范围，这里按「每文件保底 1 段」分配
@@ -1334,10 +1517,35 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                     docs, dropped_cap, per_file = _quota_docs_files(
                         docs, per_doc_cap, total_cap)
                 else:
-                    docs, dropped_cap, per_file = _quota_docs(docs, per_doc_cap, total_cap)
+                    # 问院校名单时每文件多给一段：学科卡的第 1 段是「学科说明」、
+                    # 第 2 段才是 A+/双一流 名单，per_doc_cap=1 时名单永远进不了池。
+                    cap = per_doc_cap
+                    if _ASK_ROSTER_RE.search(str(query or "")):
+                        try:
+                            cap = max(int(per_doc_cap or 1), 2)
+                        except (TypeError, ValueError):
+                            cap = 2
+                    docs, dropped_cap, per_file = _quota_docs(docs, cap, total_cap)
             else:
                 docs = _cap_per_doc(docs, per_doc_cap)[:total_cap]
                 dropped_cap, per_file = raw_n - len(docs), {}
+            # 名单保底·配额后（2026-12-14）：配额是按「每文件最高分段」保底的，而
+            # 学科卡里分数最高的恰恰是「补充：本轮参评规模」——那句「进入 A 档
+            # （含 A+/A/A-）的 10 所高校」与问句字面重合度最高，名单段在配额这一
+            # 步被整段挤掉（实测宽召回 98 段里 14 段是名单，配额后 8 段一段都没有）。
+            # 问院校时把池里各文件的非名单段**原位置换**成同文件的名单段：
+            # 文件集合、条目数、位置全不变，只换内容。
+            if _ASK_ROSTER_RE.search(str(query or "")):
+                added = _ensure_roster(docs, raw_docs, query)
+                if added:
+                    LOG.info("名单保底 | 配额后换入同文件名单段 %d 段", added)
+            # 名单优先（2026-12-14）：家长问「哪些大学能上这个专业」时，向量更爱
+            # 召回「学科说明」（大段描述专业学什么），而 A+/A/A-/双一流 这些真正
+            # 回答「哪些大学」的名单段被挤到后面甚至到不了 top_k。
+            # 只在问题明确问到「学校/大学/院校」时把名单段提前，其余问法不动。
+            docs, boosted = _prefer_roster(docs, query)
+            if boosted:
+                LOG.info("名单优先 | 提升 %d 段（问题问到院校名单）", boosted)
         core_added = []
         if core_files:
             # 分类召回的池子由各类配额决定（不按 top_k 的 30 上限截）：核心页
@@ -1388,7 +1596,13 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
                 links = []
             item = {
                 "title": title[:90],
-                "content": text[:1200],
+                # 2026-12-14：原来固定截 1200 字，而学科优势卡全文 900–1330 字、切块后
+                # 第 1 段标题（学科说明）+ 正文 + 【章节】信封加起来就逼近 1200，
+                # 「A+ 高校」「双一流」整段被切在后面几块——家长问「哪些大学能上」时
+                # 检索到的只有学科说明，95 个学科卡里 46 份受影响。
+                # 改成按当前块的完整长度返回（块本身已由切块器限长），保留 2000 硬上限
+                # 只作防御，防止异常超长块撑爆提示词。
+                "content": text[:2000],
                 "source": source,
                 "year": guess_year(name, text),
                 "publish_date": publish_date,

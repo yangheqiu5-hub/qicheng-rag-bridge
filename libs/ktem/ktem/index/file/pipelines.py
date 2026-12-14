@@ -641,7 +641,16 @@ class IndexPipeline(BaseComponent):
         made = 0
         expandable = 0
         for (start, end), group in groups.items():
-            body = full_text[start:end].strip()
+            # 整节原文取「节区间 ∪ 归属该节的各块覆盖区间」。切块器按 token 切、
+            # 不看章节边界，块尾常越过节终点，尾巴里的内容不能因为整节替换而丢掉
+            # （2026-12-14 实测：学科卡「学科说明」块尾巴的 A+/A/A- 高校名单整段消失，
+            # 家长问「哪些大学的临床医学是A+」答不出校名）。
+            covered = end
+            for ch in group:
+                chunk_end = (ch.metadata or {}).get("chunk_end")
+                if chunk_end is not None:
+                    covered = max(covered, int(chunk_end))
+            body = full_text[start:covered].strip()
             if not body or len(body) > max_chars:
                 continue
             is_expandable = len(group) >= 2

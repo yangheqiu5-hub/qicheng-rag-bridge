@@ -440,6 +440,36 @@ class ContextualChunker(BaseComponent):
                 return pos
         return cursor
 
+    @staticmethod
+    def _locate_end(text: str, full_text: str, start: int) -> int:
+        """块在原文里的结束偏移。
+
+        整节补全（pipelines._write_section_docs）要按块的**真实覆盖区间**取原文：
+        切块器按 token 切，不看章节边界，一块经常越过所属章节的终点，尾巴里带着
+        下一节的内容。2026-12-14 实测：学科卡的「学科说明」块尾巴带着 A+/A/A- 三档
+        高校名单，整节替换后名单整段消失（家长问「哪些大学的临床医学是A+」答不出校名）。
+
+        切块器不改写正文时是精确子串；否则退到尾串定位，再不行按长度外推——
+        宁可多带一点后文，也不丢内容。
+        """
+        if not text:
+            return start
+        at = full_text.find(text, start)
+        if at < 0:
+            at = full_text.find(text)
+        if at >= 0:
+            return at + len(text)
+        for size in (60, 40, 20):
+            tail = text[-size:]
+            if not tail:
+                continue
+            at = full_text.find(tail, start)
+            if at < 0:
+                at = full_text.rfind(tail)
+            if at >= 0:
+                return at + len(tail)
+        return min(len(full_text), start + len(text))
+
     def run(
         self, chunks: list[Document], full_text: str, file_name: str
     ) -> list[Document]:
@@ -495,6 +525,9 @@ class ContextualChunker(BaseComponent):
                 chunk.metadata["section_path"] = path
 
             body = chunk.text or ""
+            # 块的真实覆盖区间：整节补全据此取原文，块尾越过章节终点时不丢内容。
+            chunk.metadata["chunk_start"] = pos
+            chunk.metadata["chunk_end"] = self._locate_end(body, full_text, pos)
             # chunk 级类型标签（chunk-types 计划 M1）：纯规则、多值、入库零额外耗时。
             # 只用正文判定，不能把下面拼的【章节】/【上下文】卡片头算进去，
             # 否则每块都会因为卡片里出现政策词而被判成「依据」。
