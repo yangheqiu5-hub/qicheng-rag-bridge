@@ -1583,7 +1583,18 @@ def search(query, top_k, per_doc_cap=3, skip_coverage=False,
             if m_card and m_card.group(2).strip():
                 title = m_card.group(2).strip()
             else:
-                title = clean_title(text) or name or "片段"
+                # 2026-12-16：标题优先吃【章节】信封，别再用 clean_title 抓正文第一个
+                # Markdown 标题。切块会把下一个小节的标题行留在上一块的尾巴里，
+                # clean_title 于是取到「下一节」的名字：第5讲 §1.1 的块
+                # title=「2、两类首选的覆盖率与核心风险」而正文是「1、首选制度的三条理由」，
+                # 第3讲/第11讲同样整体错一节。挑证模型按标题判相关性，被这种错位
+                # 误导会把该拿的段落判成不相关（题②「数学中上/偏弱」丢失的帮凶）。
+                # 章节串过长（切片头把整段话当小节名）时仍退回 clean_title。
+                _sect = section_title(text)
+                if _sect and len(_sect) <= 40:
+                    title = _sect
+                else:
+                    title = clean_title(text) or name or "片段"
             source = name
             page = md.get("page_label")
             if page:
