@@ -3,7 +3,8 @@
 > （知识库隔离锚点、RRF 混合检索、省域/官方域过滤），含本团队的检索修复（切块标题优先小节标题、
 > 来源国家级优先、纯目录段剔除等 32 笔提交）。
 > 应用主仓：[yangheqiu5-hub/learning-plan-admission](https://github.com/yangheqiu5-hub/learning-plan-admission)；
-> 语料不入库，由 `upload_kotaemon.py` 从本地语料源树增量导入。
+> 语料不入库；入库与删源用本仓根的 `upload_kotaemon.py`（`--under <知识库>` 增量导入）与 `del_source.py`
+> （按文件名删来源），均支持「rag/ 根」与「仓根」两种目录布局。
 
 <div align="center">
 
