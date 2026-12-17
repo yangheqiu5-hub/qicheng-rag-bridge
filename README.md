@@ -1,3 +1,10 @@
+> **本仓用途（启程团队 fork）**：这是 [kotaemon](https://github.com/Cinnamon/kotaemon)（Apache-2.0）的 fork，
+> 用作「启程 · 学业规划助手」的检索桥接服务——`rag_bridge.py` 提供中文教育语料检索的本地 HTTP 服务
+> （知识库隔离锚点、RRF 混合检索、省域/官方域过滤），含本团队的检索修复（切块标题优先小节标题、
+> 来源国家级优先、纯目录段剔除等 32 笔提交）。
+> 应用主仓：[yangheqiu5-hub/learning-plan-admission](https://github.com/yangheqiu5-hub/learning-plan-admission)；
+> 语料不入库，由 `upload_kotaemon.py` 从本地语料源树增量导入。
+
 <div align="center">
 
 # kotaemon
